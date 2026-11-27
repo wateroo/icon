@@ -1,0 +1,6 @@
+{
+  "name": "匠心图标工坊",
+  "description": "拟物工艺风图标包自动适配与独立 APK 构建工具，支持提取已安装图标包资源、上传标准矢量图、单应用精修及端侧打包导出。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

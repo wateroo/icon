@@ -1,0 +1,20 @@
+<resources>
+    <string name="app_name">匠心图标工坊</string>
+    <string name="nav_apps">应用</string>
+    <string name="nav_studio">工坊</string>
+    <string name="nav_my_pack">我的</string>
+    <string name="segment_device_apps">手机应用</string>
+    <string name="segment_local_library">本地图标库</string>
+    <string name="title_app_icon_detail">应用图标</string>
+    <string name="title_workbench">拟物精修台</string>
+    <string name="title_my_pack">我的图标包</string>
+    <string name="action_auto_adapt_all">一键全机自动适配</string>
+    <string name="action_regenerate_pack">重新生成并更新图标包</string>
+    <string name="action_export_apk">导出 APK</string>
+    <string name="action_export_zip">导出工程包 (.zip)</string>
+    <string name="action_open_workbench">工作台拟物精修</string>
+    <string name="action_upload_vector">上传 SVG / 矢量图</string>
+    <string name="label_bake_shadow">导出时烘焙投影</string>
+    <string name="desc_bake_shadow">将柔和投影直接烘焙进 PNG，不改变包名匹配</string>
+    <string name="launcher_apply_tip">导出安装后，在 Nova、Lawnchair 或 ADW 的图标样式中选择「%1$s」。覆盖安装后如仍显示旧图标，可重新应用图标包或重启桌面。</string>
+</resources>
