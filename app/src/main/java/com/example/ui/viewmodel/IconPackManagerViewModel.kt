@@ -87,6 +87,7 @@ data class DeduplicateCenterUiState(
   val isOpen: Boolean = false,
   val isScanning: Boolean = false,
   val selectedPackId: String? = null,
+  val includeSameAppMultiple: Boolean = false,
   val groups: List<DuplicateIconGroup> = emptyList(),
   val selectedRemoveEntryIds: Set<String> = emptySet(),
 )
@@ -371,10 +372,10 @@ class IconPackManagerViewModel(private val repository: CraftIconRepository) : Vi
     disableSourcePacks: Boolean,
     deleteSourcePacks: Boolean,
     setAsPreferred: Boolean,
-    enforceSingleIconPerApp: Boolean = true,
+    enforceSingleIconPerApp: Boolean = false,
   ) {
     viewModelScope.launch {
-      _importProgressState.value = ImportProgressUiState(isBusy = true, message = "正在整合、视觉比对去重并同步映射...")
+      _importProgressState.value = ImportProgressUiState(isBusy = true, message = "正在聚合资源、比对图片去重并同步映射...")
       val res = repository.mergeManagedPacks(
         selectedPackIds = selectedPackIds,
         mergedName = mergedName,
@@ -396,13 +397,14 @@ class IconPackManagerViewModel(private val repository: CraftIconRepository) : Vi
         }
         val prefNote = if (setAsPreferred) "，已设首选" else ""
         _events.emit("整合成功：「${merged.name}」共保留 ${merged.iconCount} 枚图标$prefNote$cleanUpNote")
-        // Post-merge check: if any residual duplicates exist (e.g. when dedup was turned off), open Dedup Center automatically
-        val residualDups = repository.scanDuplicateIcons(merged.packId)
+        // Post-merge check: only auto-open Dedup Center if true image duplicates (EXACT_HASH/VISUAL_SIMILAR) remain
+        val residualDups = repository.scanDuplicateIcons(merged.packId, includeSameAppMultiple = false)
         if (residualDups.isNotEmpty()) {
           _deduplicateState.value = DeduplicateCenterUiState(
             isOpen = true,
             isScanning = false,
             selectedPackId = merged.packId,
+            includeSameAppMultiple = false,
             groups = residualDups,
             selectedRemoveEntryIds = residualDups.flatMap { g -> g.duplicates.map { it.entryId } }.toSet(),
           )
@@ -584,29 +586,43 @@ class IconPackManagerViewModel(private val repository: CraftIconRepository) : Vi
       isOpen = true,
       isScanning = true,
       selectedPackId = packId,
+      includeSameAppMultiple = false,
       groups = emptyList(),
       selectedRemoveEntryIds = emptySet(),
     )
-    refreshDeduplicateScan(packId)
+    refreshDeduplicateScan(packId, includeSameAppMultiple = false)
   }
 
   fun switchDeduplicatePack(packId: String?) {
+    val includeSame = _deduplicateState.value.includeSameAppMultiple
     _deduplicateState.update { it.copy(isScanning = true, selectedPackId = packId) }
-    refreshDeduplicateScan(packId)
+    refreshDeduplicateScan(packId, includeSame)
+  }
+
+  fun toggleIncludeSameAppMultiple() {
+    val nextInclude = !_deduplicateState.value.includeSameAppMultiple
+    val packId = _deduplicateState.value.selectedPackId
+    _deduplicateState.update { it.copy(isScanning = true, includeSameAppMultiple = nextInclude) }
+    refreshDeduplicateScan(packId, nextInclude)
   }
 
   fun closeDeduplicateCenter() {
     _deduplicateState.value = DeduplicateCenterUiState()
   }
 
-  private fun refreshDeduplicateScan(packId: String?) {
+  private fun refreshDeduplicateScan(packId: String?, includeSameAppMultiple: Boolean) {
     viewModelScope.launch {
-      val groups = repository.scanDuplicateIcons(packId)
-      val defaultSelected = groups.flatMap { g -> g.duplicates.map { it.entryId } }.toSet()
+      val groups = repository.scanDuplicateIcons(packId, includeSameAppMultiple = includeSameAppMultiple)
+      // Never auto-check SAME_APP_MULTIPLE entries for removal; only pre-check exact/visual image duplicates
+      val defaultSelected = groups
+        .filter { it.reason != com.example.domain.model.DuplicateReason.SAME_APP_MULTIPLE }
+        .flatMap { g -> g.duplicates.map { it.entryId } }
+        .toSet()
       _deduplicateState.update {
         it.copy(
           isScanning = false,
           selectedPackId = packId,
+          includeSameAppMultiple = includeSameAppMultiple,
           groups = groups,
           selectedRemoveEntryIds = defaultSelected,
         )
@@ -628,8 +644,11 @@ class IconPackManagerViewModel(private val repository: CraftIconRepository) : Vi
     viewModelScope.launch {
       _deduplicateState.update { it.copy(isScanning = true) }
       val removed = repository.executeDuplicateCleanup(state.groups, state.selectedRemoveEntryIds)
-      val remaining = repository.scanDuplicateIcons(state.selectedPackId)
-      val defaultSelected = remaining.flatMap { g -> g.duplicates.map { it.entryId } }.toSet()
+      val remaining = repository.scanDuplicateIcons(state.selectedPackId, state.includeSameAppMultiple)
+      val defaultSelected = remaining
+        .filter { it.reason != com.example.domain.model.DuplicateReason.SAME_APP_MULTIPLE }
+        .flatMap { g -> g.duplicates.map { it.entryId } }
+        .toSet()
       _deduplicateState.update {
         it.copy(
           isScanning = false,
@@ -643,11 +662,15 @@ class IconPackManagerViewModel(private val repository: CraftIconRepository) : Vi
 
   fun applySingleGroupDuplicateCleanup(group: DuplicateIconGroup) {
     val ids = group.duplicates.map { it.entryId }.toSet()
+    val includeSame = _deduplicateState.value.includeSameAppMultiple
     viewModelScope.launch {
       _deduplicateState.update { it.copy(isScanning = true) }
       val removed = repository.executeDuplicateCleanup(listOf(group), ids)
-      val remaining = repository.scanDuplicateIcons(_deduplicateState.value.selectedPackId)
-      val defaultSelected = remaining.flatMap { g -> g.duplicates.map { it.entryId } }.toSet()
+      val remaining = repository.scanDuplicateIcons(_deduplicateState.value.selectedPackId, includeSame)
+      val defaultSelected = remaining
+        .filter { it.reason != com.example.domain.model.DuplicateReason.SAME_APP_MULTIPLE }
+        .flatMap { g -> g.duplicates.map { it.entryId } }
+        .toSet()
       _deduplicateState.update {
         it.copy(
           isScanning = false,
@@ -695,26 +718,19 @@ class IconPackManagerViewModel(private val repository: CraftIconRepository) : Vi
   fun quickBindCatalogItem(item: CatalogIconItem) {
     val targetPkg = _quickBindState.value.targetAppPackage ?: return
     viewModelScope.launch {
-      repository.quickAssociateCatalogItemToApp(item, targetPkg, setAsActive = true)
+      repository.quickAssociateCatalogItemToApp(item, targetPkg, setAsActive = true, replaceExistingInSamePack = false)
       _quickBindState.update { state ->
         val updatedIcons = state.loadedIcons.map { existing ->
-          when {
-            existing.id == item.id && !existing.mappedPackages.contains(targetPkg) -> {
-              existing.copy(mappedPackages = listOf(targetPkg) + existing.mappedPackages)
-            }
-            existing.id != item.id &&
-              existing.sourceType == com.example.domain.model.IconSourceType.IMPORTED_PACK &&
-              existing.category == item.category &&
-              existing.mappedPackages.contains(targetPkg) -> {
-              existing.copy(mappedPackages = existing.mappedPackages.filterNot { it == targetPkg })
-            }
-            else -> existing
+          if (existing.id == item.id && !existing.mappedPackages.contains(targetPkg)) {
+            existing.copy(mappedPackages = listOf(targetPkg) + existing.mappedPackages)
+          } else {
+            existing
           }
         }
         state.copy(loadedIcons = updatedIcons, justBoundIconId = item.id)
       }
       val appLabel = uiState.value.installedApps.firstOrNull { it.packageName == targetPkg }?.appLabel ?: targetPkg
-      _events.emit("已将「${item.name}」快速关联到「$appLabel」并设为当前图标")
+      _events.emit("已将「${item.name}」追加关联到「$appLabel」并设为当前图标")
     }
   }
 

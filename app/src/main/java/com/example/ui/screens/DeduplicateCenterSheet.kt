@@ -113,12 +113,12 @@ fun DeduplicateCenterSheet(
       ) {
         Column(modifier = Modifier.weight(1f)) {
           Text(
-            text = "合并去重中心 · 重复识别",
+            text = "合并去重中心 · 图片去重",
             style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold),
             color = palette.textPrimary,
           )
           Text(
-            text = "智能识别完全相同、视觉相似与同一应用重复图标，确保每个 App 只留 1 枚最优图标",
+            text = "仅清理完全相同或视觉相似的重复图片，完整保留同一应用的多款不同样式图标",
             style = MaterialTheme.typography.labelSmall,
             color = palette.textSecondary,
           )
@@ -166,7 +166,7 @@ fun DeduplicateCenterSheet(
         FilterChip(
           selected = reasonFilter == null,
           onClick = { reasonFilter = null },
-          label = { Text("全部重复 (${state.groups.size})") },
+          label = { Text("全部 (${state.groups.size})") },
           colors = FilterChipDefaults.filterChipColors(
             selectedContainerColor = palette.accentSoft,
             selectedLabelColor = palette.accent,
@@ -182,14 +182,34 @@ fun DeduplicateCenterSheet(
           ),
         )
         FilterChip(
-          selected = reasonFilter == DuplicateReason.SAME_APP_MULTIPLE,
-          onClick = { reasonFilter = DuplicateReason.SAME_APP_MULTIPLE },
-          label = { Text("同应用多图 ($sameAppCount)") },
+          selected = state.includeSameAppMultiple,
+          onClick = {
+            if (state.includeSameAppMultiple && reasonFilter == DuplicateReason.SAME_APP_MULTIPLE) {
+              reasonFilter = null
+            }
+            viewModel.toggleIncludeSameAppMultiple()
+          },
+          label = {
+            Text(
+              if (state.includeSameAppMultiple) "已显示同应用多款 ($sameAppCount)" else "排查同应用多款(默认保留)",
+            )
+          },
           colors = FilterChipDefaults.filterChipColors(
             selectedContainerColor = palette.accentSoft,
             selectedLabelColor = palette.accent,
           ),
         )
+        if (state.includeSameAppMultiple && sameAppCount > 0) {
+          FilterChip(
+            selected = reasonFilter == DuplicateReason.SAME_APP_MULTIPLE,
+            onClick = { reasonFilter = DuplicateReason.SAME_APP_MULTIPLE },
+            label = { Text("仅看同应用多款 ($sameAppCount)") },
+            colors = FilterChipDefaults.filterChipColors(
+              selectedContainerColor = palette.accentSoft,
+              selectedLabelColor = palette.accent,
+            ),
+          )
+        }
       }
 
       if (state.groups.isNotEmpty() && !state.isScanning) {
@@ -235,10 +255,10 @@ fun DeduplicateCenterSheet(
           Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = palette.accent, modifier = Modifier.size(44.dp))
             Spacer(modifier = Modifier.height(10.dp))
-            Text("未发现重复图标", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
+            Text("未发现重复图片", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-              text = "当前图标包纯净无冗余，每个应用均只有唯一对应图标。",
+              text = "当前图标包无相同或视觉相似的冗余图片，同应用的不同样式图标均已完整保留。",
               style = MaterialTheme.typography.bodySmall,
               color = palette.textSecondary,
             )

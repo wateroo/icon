@@ -452,7 +452,8 @@ class ExampleUnitTest {
       ),
     )
 
-    val groups = IconDeduplicationEngine.findDuplicateGroups(
+    // Default image-only deduplication keeps distinct icons for the same app (only removes duplicate images)
+    val imageOnlyGroups = IconDeduplicationEngine.findDuplicateGroups(
       inputs = inputs,
       appLabelsByPkg = mapOf(
         "com.tencent.mm" to "微信",
@@ -460,18 +461,29 @@ class ExampleUnitTest {
       ),
     )
 
-    val byReason = groups.groupBy { it.reason }
-    assertEquals(1, byReason[DuplicateReason.EXACT_HASH]?.size)
-    assertEquals("e_exact_1", byReason[DuplicateReason.EXACT_HASH]?.first()?.primary?.entryId)
-    assertEquals(listOf("e_exact_2"), byReason[DuplicateReason.EXACT_HASH]?.first()?.duplicates?.map { it.entryId })
+    val byReasonDefault = imageOnlyGroups.groupBy { it.reason }
+    assertEquals(1, byReasonDefault[DuplicateReason.EXACT_HASH]?.size)
+    assertEquals("e_exact_1", byReasonDefault[DuplicateReason.EXACT_HASH]?.first()?.primary?.entryId)
+    assertEquals(listOf("e_exact_2"), byReasonDefault[DuplicateReason.EXACT_HASH]?.first()?.duplicates?.map { it.entryId })
 
-    assertEquals(1, byReason[DuplicateReason.VISUAL_SIMILAR]?.size)
-    assertEquals("e_exact_1", byReason[DuplicateReason.VISUAL_SIMILAR]?.first()?.primary?.entryId)
-    assertEquals(listOf("e_vis_2"), byReason[DuplicateReason.VISUAL_SIMILAR]?.first()?.duplicates?.map { it.entryId })
+    assertEquals(1, byReasonDefault[DuplicateReason.VISUAL_SIMILAR]?.size)
+    assertEquals("e_exact_1", byReasonDefault[DuplicateReason.VISUAL_SIMILAR]?.first()?.primary?.entryId)
+    assertEquals(listOf("e_vis_2"), byReasonDefault[DuplicateReason.VISUAL_SIMILAR]?.first()?.duplicates?.map { it.entryId })
 
-    assertEquals(1, byReason[DuplicateReason.SAME_APP_MULTIPLE]?.size)
-    assertEquals("e_app_1", byReason[DuplicateReason.SAME_APP_MULTIPLE]?.first()?.primary?.entryId)
-    assertEquals(listOf("e_app_2"), byReason[DuplicateReason.SAME_APP_MULTIPLE]?.first()?.duplicates?.map { it.entryId })
+    assertNull(byReasonDefault[DuplicateReason.SAME_APP_MULTIPLE])
+
+    // Opt-in same-app grouping still available when requested
+    val withSameAppGroups = IconDeduplicationEngine.findDuplicateGroups(
+      inputs = inputs,
+      appLabelsByPkg = mapOf(
+        "com.tencent.mm" to "微信",
+        "com.eg.android.AlipayGphone" to "支付宝",
+      ),
+      includeSameAppMultiple = true,
+    ).groupBy { it.reason }
+    assertEquals(1, withSameAppGroups[DuplicateReason.SAME_APP_MULTIPLE]?.size)
+    assertEquals("e_app_1", withSameAppGroups[DuplicateReason.SAME_APP_MULTIPLE]?.first()?.primary?.entryId)
+    assertEquals(listOf("e_app_2"), withSameAppGroups[DuplicateReason.SAME_APP_MULTIPLE]?.first()?.duplicates?.map { it.entryId })
   }
 
   @Test

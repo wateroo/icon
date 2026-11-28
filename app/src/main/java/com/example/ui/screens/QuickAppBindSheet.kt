@@ -143,7 +143,7 @@ fun QuickAppBindSheet(
             color = palette.textPrimary,
           )
           Text(
-            text = "选定目标应用后，点击图标即可秒速绑定并设为首选（同包自动替换旧绑定，避免重复）",
+            text = "选定目标应用后，点击图标即可追加绑定并设为当前显示（同一应用可保留多款不重复图标）",
             style = MaterialTheme.typography.labelSmall,
             color = palette.textSecondary,
           )

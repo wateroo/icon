@@ -222,6 +222,7 @@ object IconDeduplicationEngine {
   fun findDuplicateGroups(
     inputs: List<IconDedupInput>,
     appLabelsByPkg: Map<String, String> = emptyMap(),
+    includeSameAppMultiple: Boolean = false,
   ): List<DuplicateIconGroup> {
     if (inputs.size < 2) return emptyList()
 
@@ -312,30 +313,32 @@ object IconDeduplicationEngine {
     }
     consumedIds.addAll(visualConsumed)
 
-    // Pass 3: Same-app multiple bound icons (different artwork both bound to the exact same package)
-    val remainingForApp = sorted.filter { !consumedIds.contains(it.entryId) && it.mappedPackages.isNotEmpty() }
-    val byAppPkg = LinkedHashMap<String, MutableList<IconDedupInput>>()
-    for (item in remainingForApp) {
-      for (pkg in item.mappedPackages) {
-        byAppPkg.getOrPut(pkg) { mutableListOf() }.add(item)
+    // Pass 3 (opt-in only): Same-app multiple bound icons (different artwork both bound to the exact same package)
+    if (includeSameAppMultiple) {
+      val remainingForApp = sorted.filter { !consumedIds.contains(it.entryId) && it.mappedPackages.isNotEmpty() }
+      val byAppPkg = LinkedHashMap<String, MutableList<IconDedupInput>>()
+      for (item in remainingForApp) {
+        for (pkg in item.mappedPackages) {
+          byAppPkg.getOrPut(pkg) { mutableListOf() }.add(item)
+        }
       }
-    }
 
-    val seenInSameAppPass = HashSet<String>()
-    for ((pkg, list) in byAppPkg) {
-      val distinctEntries = list.distinctBy { it.entryId }.filter { !seenInSameAppPass.contains(it.entryId) }
-      if (distinctEntries.size < 2) continue
-      val primary = distinctEntries.first()
-      val dups = distinctEntries.drop(1)
-      dups.forEach { seenInSameAppPass.add(it.entryId) }
-      val appLabel = appLabelsByPkg[pkg]?.takeIf { it.isNotBlank() } ?: pkg
-      groups += DuplicateIconGroup(
-        groupId = "app_${pkg}_${primary.entryId}",
-        reason = DuplicateReason.SAME_APP_MULTIPLE,
-        detailLabel = "同一应用绑定多枚图标：$appLabel ($pkg)",
-        primary = primary.toMember(isKeepPrimary = true),
-        duplicates = dups.map { it.toMember(isKeepPrimary = false) },
-      )
+      val seenInSameAppPass = HashSet<String>()
+      for ((pkg, list) in byAppPkg) {
+        val distinctEntries = list.distinctBy { it.entryId }.filter { !seenInSameAppPass.contains(it.entryId) }
+        if (distinctEntries.size < 2) continue
+        val primary = distinctEntries.first()
+        val dups = distinctEntries.drop(1)
+        dups.forEach { seenInSameAppPass.add(it.entryId) }
+        val appLabel = appLabelsByPkg[pkg]?.takeIf { it.isNotBlank() } ?: pkg
+        groups += DuplicateIconGroup(
+          groupId = "app_${pkg}_${primary.entryId}",
+          reason = DuplicateReason.SAME_APP_MULTIPLE,
+          detailLabel = "同一应用多款不同图标：$appLabel ($pkg)",
+          primary = primary.toMember(isKeepPrimary = true),
+          duplicates = dups.map { it.toMember(isKeepPrimary = false) },
+        )
+      }
     }
 
     return groups

@@ -22,6 +22,7 @@ data class StudioPreferences(
   val preferredIconSourcePack: String = "",
   val disabledInstalledPacks: Set<String> = emptySet(),
   val packCategories: Map<String, String> = emptyMap(),
+  val includeAlternateIconsOnExport: Boolean = true,
 )
 
 class SettingsDataStore(private val context: Context) {
@@ -36,6 +37,7 @@ class SettingsDataStore(private val context: Context) {
     val PREFERRED_ICON_SOURCE_PACK = stringPreferencesKey("preferred_icon_source_pack")
     val DISABLED_INSTALLED_PACKS = stringSetPreferencesKey("disabled_installed_packs")
     val PACK_CATEGORIES_JSON = stringPreferencesKey("pack_categories_json")
+    val INCLUDE_ALTERNATE_ICONS_ON_EXPORT = booleanPreferencesKey("include_alternate_icons_on_export")
   }
 
   val preferencesFlow: Flow<StudioPreferences> = context.craftDataStore.data.map { prefs ->
@@ -53,6 +55,7 @@ class SettingsDataStore(private val context: Context) {
       preferredIconSourcePack = prefs[Keys.PREFERRED_ICON_SOURCE_PACK] ?: "",
       disabledInstalledPacks = prefs[Keys.DISABLED_INSTALLED_PACKS] ?: emptySet(),
       packCategories = categories,
+      includeAlternateIconsOnExport = prefs[Keys.INCLUDE_ALTERNATE_ICONS_ON_EXPORT] ?: true,
     )
   }
 
@@ -62,6 +65,10 @@ class SettingsDataStore(private val context: Context) {
 
   suspend fun setBakeShadowOnExport(enabled: Boolean) {
     context.craftDataStore.edit { it[Keys.BAKE_SHADOW_ON_EXPORT] = enabled }
+  }
+
+  suspend fun setIncludeAlternateIconsOnExport(enabled: Boolean) {
+    context.craftDataStore.edit { it[Keys.INCLUDE_ALTERNATE_ICONS_ON_EXPORT] = enabled }
   }
 
   suspend fun setExportIconSizePx(sizePx: Int) {

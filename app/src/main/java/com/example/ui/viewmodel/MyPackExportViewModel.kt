@@ -33,6 +33,7 @@ data class MyPackExportUiState(
   val previousBuiltCount: Int = 0,
   val buildSnapshot: PackBuildSnapshot = PackBuildSnapshot(),
   val bakeShadowOnExport: Boolean = true,
+  val includeAlternateIconsOnExport: Boolean = true,
   val exportIconSizePx: Int = 288,
   val themeMode: String = "system",
   val installedIconPacks: List<InstalledIconPackInfo> = emptyList(),
@@ -85,6 +86,7 @@ class MyPackExportViewModel(
       previousBuiltCount = snapshot.builtPackageSignatures.size,
       buildSnapshot = snapshot,
       bakeShadowOnExport = prefs.bakeShadowOnExport,
+      includeAlternateIconsOnExport = prefs.includeAlternateIconsOnExport,
       exportIconSizePx = prefs.exportIconSizePx,
       themeMode = prefs.themeMode,
       installedIconPacks = packs,
@@ -111,6 +113,12 @@ class MyPackExportViewModel(
   fun setBakeShadow(enabled: Boolean) {
     viewModelScope.launch {
       repository.setBakeShadowOnExport(enabled)
+    }
+  }
+
+  fun setIncludeAlternateIcons(enabled: Boolean) {
+    viewModelScope.launch {
+      repository.setIncludeAlternateIconsOnExport(enabled)
     }
   }
 

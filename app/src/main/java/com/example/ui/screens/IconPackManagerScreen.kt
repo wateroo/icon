@@ -959,7 +959,7 @@ private fun MergePacksDialog(
   val selectedOrder = remember { mutableStateListOf<String>().apply { addAll(initialSelectedIds) } }
   var mergedName by remember { mutableStateOf("匠心整合图标包") }
   var dedupByHash by remember { mutableStateOf(true) }
-  var enforceSingleIconPerApp by remember { mutableStateOf(true) }
+  var enforceSingleIconPerApp by remember { mutableStateOf(false) }
   var keepOnlyMapped by remember { mutableStateOf(true) }
   var pruneUnmatched by remember { mutableStateOf(false) }
   var setAsPreferred by remember { mutableStateOf(true) }
@@ -1104,7 +1104,7 @@ private fun MergePacksDialog(
         ) {
           Checkbox(checked = dedupByHash, onCheckedChange = { dedupByHash = it })
           Spacer(modifier = Modifier.width(4.dp))
-          Text("跨包比对 SHA-256 与视觉相似去重并合并包名", style = MaterialTheme.typography.bodySmall)
+          Text("跨包比对图片内容去重（图片相同才删，不重复全保留）", style = MaterialTheme.typography.bodySmall)
         }
 
         Row(
@@ -1113,7 +1113,7 @@ private fun MergePacksDialog(
         ) {
           Checkbox(checked = enforceSingleIconPerApp, onCheckedChange = { enforceSingleIconPerApp = it })
           Spacer(modifier = Modifier.width(4.dp))
-          Text("每个 App 仅保留 1 枚最优图标 (防同应用重复)", style = MaterialTheme.typography.bodySmall, color = palette.textPrimary)
+          Text("每个 App 仅留 1 枚图标（不勾选则保留多款不同样式）", style = MaterialTheme.typography.bodySmall, color = palette.textPrimary)
         }
 
         Row(

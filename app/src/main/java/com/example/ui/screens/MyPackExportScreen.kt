@@ -206,39 +206,75 @@ fun MyPackExportScreen(
         }
       }
 
-      // "导出时烘焙投影" Toggle Switch Card (Screenshot 4)
+      // "导出时烘焙投影" & "导出同应用多款备选图标" Toggle Switch Cards
       item(key = "bake_shadow_card") {
-        Surface(
-          modifier = Modifier.fillMaxWidth(),
-          shape = RoundedCornerShape(16.dp),
-          color = palette.cardSurface,
-          border = BorderStroke(0.8.dp, palette.hairline),
-        ) {
-          Row(
-            modifier = Modifier
-              .fillMaxWidth()
-              .padding(horizontal = 16.dp, vertical = 14.dp),
-            verticalAlignment = Alignment.CenterVertically,
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+          Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            color = palette.cardSurface,
+            border = BorderStroke(0.8.dp, palette.hairline),
           ) {
-            Column(modifier = Modifier.weight(1f)) {
-              Text(
-                text = "导出时烘焙投影",
-                style = MaterialTheme.typography.titleMedium,
-                color = palette.textPrimary,
-              )
-              Spacer(modifier = Modifier.height(2.dp))
-              Text(
-                text = "将柔和投影直接烘焙进 PNG，不改变包名匹配",
-                style = MaterialTheme.typography.bodyMedium,
-                color = palette.textSecondary,
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Column(modifier = Modifier.weight(1f)) {
+                Text(
+                  text = "导出时烘焙投影",
+                  style = MaterialTheme.typography.titleMedium,
+                  color = palette.textPrimary,
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                  text = "将柔和投影直接烘焙进 PNG，不改变包名匹配",
+                  style = MaterialTheme.typography.bodyMedium,
+                  color = palette.textSecondary,
+                )
+              }
+              Spacer(modifier = Modifier.width(12.dp))
+              CraftPillSwitch(
+                checked = uiState.bakeShadowOnExport,
+                onCheckedChange = viewModel::setBakeShadow,
+                testTag = "bake_shadow_switch",
               )
             }
-            Spacer(modifier = Modifier.width(12.dp))
-            CraftPillSwitch(
-              checked = uiState.bakeShadowOnExport,
-              onCheckedChange = viewModel::setBakeShadow,
-              testTag = "bake_shadow_switch",
-            )
+          }
+
+          Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            color = palette.cardSurface,
+            border = BorderStroke(0.8.dp, palette.hairline),
+          ) {
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Column(modifier = Modifier.weight(1f)) {
+                Text(
+                  text = "导出同应用多款备选图标",
+                  style = MaterialTheme.typography.titleMedium,
+                  color = palette.textPrimary,
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                  text = "聚合多个图标包中同一应用的不重复图标并写入 drawable.xml，方便桌面切换",
+                  style = MaterialTheme.typography.bodyMedium,
+                  color = palette.textSecondary,
+                )
+              }
+              Spacer(modifier = Modifier.width(12.dp))
+              CraftPillSwitch(
+                checked = uiState.includeAlternateIconsOnExport,
+                onCheckedChange = viewModel::setIncludeAlternateIcons,
+                testTag = "include_alternate_icons_switch",
+              )
+            }
           }
         }
       }
