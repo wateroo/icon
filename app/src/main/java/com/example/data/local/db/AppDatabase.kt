@@ -4,6 +4,8 @@ import android.content.Context
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
   entities = [
@@ -14,7 +16,7 @@ import androidx.room.RoomDatabase
     ManagedPackEntity::class,
     ManagedPackIconEntity::class,
   ],
-  version = 2,
+  version = 3,
   exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -24,13 +26,24 @@ abstract class AppDatabase : RoomDatabase() {
     @Volatile
     private var INSTANCE: AppDatabase? = null
 
+    val MIGRATION_2_3 = object : Migration(2, 3) {
+      override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_managed_pack_icons_packId` ON `managed_pack_icons` (`packId`)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS `index_managed_pack_icons_sha256` ON `managed_pack_icons` (`sha256`)")
+      }
+    }
+
     fun getInstance(context: Context): AppDatabase {
       return INSTANCE ?: synchronized(this) {
         INSTANCE ?: Room.databaseBuilder(
           context.applicationContext,
           AppDatabase::class.java,
           "craft_icon_studio.db",
-        ).fallbackToDestructiveMigration().build().also { INSTANCE = it }
+        )
+          .addMigrations(MIGRATION_2_3)
+          .fallbackToDestructiveMigrationFrom(1)
+          .build()
+          .also { INSTANCE = it }
       }
     }
   }

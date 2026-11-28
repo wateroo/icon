@@ -93,6 +93,24 @@ class PackageScannerRepository(private val context: Context) {
     apps.sortedBy { it.label.lowercase(Locale.ROOT) }
   }
 
+  suspend fun scanInstalledLauncherPackageSet(): Set<String> = withContext(Dispatchers.IO) {
+    val mainIntent = Intent(Intent.ACTION_MAIN).apply {
+      addCategory(Intent.CATEGORY_LAUNCHER)
+    }
+    val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      pm.queryIntentActivities(mainIntent, PackageManager.ResolveInfoFlags.of(0L))
+    } else {
+      @Suppress("DEPRECATION")
+      pm.queryIntentActivities(mainIntent, 0)
+    }
+    val packages = HashSet<String>(resolved.size)
+    for (ri in resolved) {
+      val pkg = ri.activityInfo?.packageName ?: continue
+      if (pkg != context.packageName) packages.add(pkg)
+    }
+    packages
+  }
+
   suspend fun scanInstalledIconPacks(): List<InstalledIconPackInfo> = withContext(Dispatchers.IO) {
     val packPackages = linkedMapOf<String, String>()
     for (action in iconPackActions) {

@@ -1,6 +1,7 @@
 package com.example.data.local.db
 
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 
 @Entity(tableName = "projects")
@@ -61,7 +62,13 @@ data class ManagedPackEntity(
   val updatedAtMillis: Long,
 )
 
-@Entity(tableName = "managed_pack_icons")
+@Entity(
+  tableName = "managed_pack_icons",
+  indices = [
+    Index(value = ["packId"]),
+    Index(value = ["sha256"]),
+  ],
+)
 data class ManagedPackIconEntity(
   @PrimaryKey val entryId: String,
   val packId: String,

@@ -1,5 +1,7 @@
 package com.example.ui.screens
 
+import android.content.Intent
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -49,6 +51,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -69,6 +72,7 @@ fun MyPackExportScreen(
   modifier: Modifier = Modifier,
 ) {
   val palette = LocalCraftPalette.current
+  val context = LocalContext.current
   var showConfigDialog by remember { mutableStateOf(false) }
 
   val createApkLauncher = rememberLauncherForActivityResult(
@@ -461,6 +465,26 @@ fun MyPackExportScreen(
         if (!isBuilding) {
           TextButton(onClick = viewModel::dismissBuildProgress) {
             Text("完成", color = palette.accent)
+          }
+        }
+      },
+      dismissButton = {
+        val outUri = p.outputContentUri
+        if (!isBuilding && p.stage == ApkBuildStage.SUCCESS && !outUri.isNullOrBlank()) {
+          TextButton(
+            onClick = {
+              runCatching {
+                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                  type = "application/vnd.android.package-archive"
+                  putExtra(Intent.EXTRA_STREAM, Uri.parse(outUri))
+                  addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                context.startActivity(Intent.createChooser(shareIntent, "分享或使用其他应用打开 APK"))
+              }
+            },
+            modifier = Modifier.testTag("share_exported_apk_btn"),
+          ) {
+            Text("分享 / 打开方式", color = palette.textPrimary)
           }
         }
       },

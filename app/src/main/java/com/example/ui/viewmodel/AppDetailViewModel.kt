@@ -102,6 +102,7 @@ class AppDetailViewModel(
             packPackageName = item.packPackageName.orEmpty(),
             drawableName = item.drawableName.orEmpty(),
             imagePath = item.imagePath.orEmpty(),
+            sha256 = item.sha256,
           )
         }
         IconSourceType.VECTOR_CUSTOM, IconSourceType.BUILTIN_GLYPH -> {

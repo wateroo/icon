@@ -7,7 +7,10 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.local.db.ManagedPackIconEntity
 import com.example.data.repository.CraftIconRepository
 import com.example.domain.model.AppAdaptationEntry
+import com.example.domain.model.CatalogIconItem
+import com.example.domain.model.DuplicateIconGroup
 import com.example.domain.model.ManagedIconPackSummary
+import com.example.domain.model.PackCategoryPresets
 import com.example.domain.model.UnmappedIconDiagnosticItem
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -40,11 +43,14 @@ enum class PackSortBy(val label: String) {
 data class PackFilterState(
   val searchQuery: String = "",
   val sourceFilter: PackSourceFilter = PackSourceFilter.ALL,
+  val categoryFilter: String = "全部分类",
   val onlyEnabled: Boolean = false,
   val onlyHighMatch: Boolean = false,
   val onlyRedundant: Boolean = false,
   val sortBy: PackSortBy = PackSortBy.MATCH_COUNT,
   val isAscending: Boolean = false,
+  val isMultiSelectMode: Boolean = false,
+  val selectedPackIds: Set<String> = emptySet(),
 )
 
 data class ImportProgressUiState(
@@ -57,13 +63,17 @@ data class IconPackManagerUiState(
   val packs: List<ManagedIconPackSummary> = emptyList(),
   val allPacks: List<ManagedIconPackSummary> = emptyList(),
   val installedApps: List<AppAdaptationEntry> = emptyList(),
+  val availableCategories: List<String> = emptyList(),
   val searchQuery: String = "",
   val sourceFilter: PackSourceFilter = PackSourceFilter.ALL,
+  val categoryFilter: String = "全部分类",
   val onlyEnabled: Boolean = false,
   val onlyHighMatch: Boolean = false,
   val onlyRedundant: Boolean = false,
   val sortBy: PackSortBy = PackSortBy.MATCH_COUNT,
   val isAscending: Boolean = false,
+  val isMultiSelectMode: Boolean = false,
+  val selectedPackIds: Set<String> = emptySet(),
 )
 
 data class UnmappedDiagnosticsUiState(
@@ -71,6 +81,23 @@ data class UnmappedDiagnosticsUiState(
   val isLoading: Boolean = false,
   val selectedPackId: String? = null, // null = all enabled local packs
   val items: List<UnmappedIconDiagnosticItem> = emptyList(),
+)
+
+data class DeduplicateCenterUiState(
+  val isOpen: Boolean = false,
+  val isScanning: Boolean = false,
+  val selectedPackId: String? = null,
+  val groups: List<DuplicateIconGroup> = emptyList(),
+  val selectedRemoveEntryIds: Set<String> = emptySet(),
+)
+
+data class QuickAppBindUiState(
+  val isOpen: Boolean = false,
+  val isLoadingIcons: Boolean = false,
+  val targetAppPackage: String? = null,
+  val selectedPackIds: Set<String> = emptySet(),
+  val loadedIcons: List<CatalogIconItem> = emptyList(),
+  val justBoundIconId: String? = null,
 )
 
 class IconPackManagerViewModel(private val repository: CraftIconRepository) : ViewModel() {
@@ -83,6 +110,12 @@ class IconPackManagerViewModel(private val repository: CraftIconRepository) : Vi
   private val _diagnosticState = MutableStateFlow(UnmappedDiagnosticsUiState())
   val diagnosticState: StateFlow<UnmappedDiagnosticsUiState> = _diagnosticState.asStateFlow()
 
+  private val _deduplicateState = MutableStateFlow(DeduplicateCenterUiState())
+  val deduplicateState: StateFlow<DeduplicateCenterUiState> = _deduplicateState.asStateFlow()
+
+  private val _quickBindState = MutableStateFlow(QuickAppBindUiState())
+  val quickBindState: StateFlow<QuickAppBindUiState> = _quickBindState.asStateFlow()
+
   private val _events = MutableSharedFlow<String>(extraBufferCapacity = 4)
   val events: SharedFlow<String> = _events.asSharedFlow()
 
@@ -91,15 +124,30 @@ class IconPackManagerViewModel(private val repository: CraftIconRepository) : Vi
     repository.appAdaptationsFlow,
     filterState,
   ) { packs, apps, filter ->
+    val usedCategories = packs.mapNotNull { it.categoryTag.takeIf(String::isNotBlank) }.distinct()
+    val availableCats = buildList {
+      add("全部分类")
+      add("未归类")
+      addAll((usedCategories + PackCategoryPresets.defaults).distinct())
+    }
+
     val filtered = packs.filter { p ->
       if (filter.searchQuery.isNotBlank()) {
         val q = filter.searchQuery.lowercase(Locale.ROOT)
-        if (!p.name.lowercase(Locale.ROOT).contains(q) && !p.packageName.lowercase(Locale.ROOT).contains(q)) {
+        if (!p.name.lowercase(Locale.ROOT).contains(q) &&
+          !p.packageName.lowercase(Locale.ROOT).contains(q) &&
+          !p.categoryTag.lowercase(Locale.ROOT).contains(q)
+        ) {
           return@filter false
         }
       }
       if (filter.sourceFilter == PackSourceFilter.IMPORTED && p.isInstalledSystemPack) return@filter false
       if (filter.sourceFilter == PackSourceFilter.INSTALLED && !p.isInstalledSystemPack) return@filter false
+      when (filter.categoryFilter) {
+        "全部分类" -> Unit
+        "未归类" -> if (p.categoryTag.isNotBlank()) return@filter false
+        else -> if (p.categoryTag != filter.categoryFilter) return@filter false
+      }
       if (filter.onlyEnabled && !p.isEnabled) return@filter false
       if (filter.onlyHighMatch && p.matchRatio < 0.4f) return@filter false
       if (filter.onlyRedundant && p.redundantCount <= 0) return@filter false
@@ -119,13 +167,17 @@ class IconPackManagerViewModel(private val repository: CraftIconRepository) : Vi
       packs = finalPacks,
       allPacks = packs,
       installedApps = apps,
+      availableCategories = availableCats,
       searchQuery = filter.searchQuery,
       sourceFilter = filter.sourceFilter,
+      categoryFilter = filter.categoryFilter,
       onlyEnabled = filter.onlyEnabled,
       onlyHighMatch = filter.onlyHighMatch,
       onlyRedundant = filter.onlyRedundant,
       sortBy = filter.sortBy,
       isAscending = filter.isAscending,
+      isMultiSelectMode = filter.isMultiSelectMode,
+      selectedPackIds = filter.selectedPackIds,
     )
   }.stateIn(
     scope = viewModelScope,
@@ -166,6 +218,71 @@ class IconPackManagerViewModel(private val repository: CraftIconRepository) : Vi
 
   fun toggleOnlyRedundant(v: Boolean) {
     filterState.update { it.copy(onlyRedundant = v) }
+  }
+
+  fun selectCategoryFilter(category: String) {
+    filterState.update { it.copy(categoryFilter = category) }
+  }
+
+  fun toggleMultiSelectMode(enabled: Boolean? = null) {
+    filterState.update { current ->
+      val next = enabled ?: !current.isMultiSelectMode
+      current.copy(
+        isMultiSelectMode = next,
+        selectedPackIds = if (next) current.selectedPackIds else emptySet(),
+      )
+    }
+  }
+
+  fun togglePackSelection(packId: String) {
+    filterState.update { current ->
+      val next = current.selectedPackIds.toMutableSet()
+      if (!next.add(packId)) next.remove(packId)
+      current.copy(isMultiSelectMode = true, selectedPackIds = next)
+    }
+  }
+
+  fun selectAllVisiblePacks() {
+    val visibleIds = uiState.value.packs.map { it.packId }.toSet()
+    filterState.update { it.copy(isMultiSelectMode = true, selectedPackIds = visibleIds) }
+  }
+
+  fun clearPackSelection() {
+    filterState.update { it.copy(selectedPackIds = emptySet()) }
+  }
+
+  fun assignCategoryToPacks(packIds: List<String>, categoryTag: String) {
+    if (packIds.isEmpty()) return
+    viewModelScope.launch {
+      repository.setPacksCategory(packIds, categoryTag)
+      val label = categoryTag.trim().ifBlank { "未归类" }
+      _events.emit("已将 ${packIds.size} 个图标包归类至「$label」")
+    }
+  }
+
+  fun batchSetPacksEnabled(packIds: List<String>, enabled: Boolean) {
+    if (packIds.isEmpty()) return
+    viewModelScope.launch {
+      _importProgressState.value = ImportProgressUiState(isBusy = true, message = "正在批量更新启用状态...")
+      repository.setPacksEnabledBatch(packIds, enabled)
+      _importProgressState.value = ImportProgressUiState()
+      _events.emit(if (enabled) "已批量启用 ${packIds.size} 个图标包" else "已批量停用 ${packIds.size} 个图标包")
+    }
+  }
+
+  fun batchDeleteLocalPacks(packIds: List<String>) {
+    val localIds = packIds.filter { !it.startsWith("installed:") }
+    if (localIds.isEmpty()) {
+      _events.tryEmit("系统已安装图标包无法删除，可选择停用")
+      return
+    }
+    viewModelScope.launch {
+      _importProgressState.value = ImportProgressUiState(isBusy = true, message = "正在批量移除图标包...")
+      val count = repository.deleteManagedPacksBatch(localIds)
+      _importProgressState.value = ImportProgressUiState()
+      filterState.update { it.copy(isMultiSelectMode = false, selectedPackIds = emptySet()) }
+      _events.emit("已移除 $count 个本地图标包")
+    }
   }
 
   fun setSortBy(sort: PackSortBy) {
@@ -254,9 +371,10 @@ class IconPackManagerViewModel(private val repository: CraftIconRepository) : Vi
     disableSourcePacks: Boolean,
     deleteSourcePacks: Boolean,
     setAsPreferred: Boolean,
+    enforceSingleIconPerApp: Boolean = true,
   ) {
     viewModelScope.launch {
-      _importProgressState.value = ImportProgressUiState(isBusy = true, message = "正在整合与同步图标映射...")
+      _importProgressState.value = ImportProgressUiState(isBusy = true, message = "正在整合、视觉比对去重并同步映射...")
       val res = repository.mergeManagedPacks(
         selectedPackIds = selectedPackIds,
         mergedName = mergedName,
@@ -266,16 +384,29 @@ class IconPackManagerViewModel(private val repository: CraftIconRepository) : Vi
         disableSourcePacks = disableSourcePacks,
         deleteSourcePacks = deleteSourcePacks,
         setAsPreferred = setAsPreferred,
+        enforceSingleIconPerApp = enforceSingleIconPerApp,
       )
       _importProgressState.value = ImportProgressUiState()
-      res.onSuccess {
+      res.onSuccess { merged ->
+        filterState.update { it.copy(isMultiSelectMode = false, selectedPackIds = emptySet()) }
         val cleanUpNote = when {
-          deleteSourcePacks -> "，并已彻底移除被合并的源图标包"
-          disableSourcePacks -> "，并已自动关闭被合并源包的启用开关"
+          deleteSourcePacks -> "，已移除源包"
+          disableSourcePacks -> "，已停用源包"
           else -> ""
         }
-        val prefNote = if (setAsPreferred) "，已自动设为首选图标包" else ""
-        _events.emit("整合成功：「${it.name}」共保留 ${it.iconCount} 枚图标$prefNote$cleanUpNote")
+        val prefNote = if (setAsPreferred) "，已设首选" else ""
+        _events.emit("整合成功：「${merged.name}」共保留 ${merged.iconCount} 枚图标$prefNote$cleanUpNote")
+        // Post-merge check: if any residual duplicates exist (e.g. when dedup was turned off), open Dedup Center automatically
+        val residualDups = repository.scanDuplicateIcons(merged.packId)
+        if (residualDups.isNotEmpty()) {
+          _deduplicateState.value = DeduplicateCenterUiState(
+            isOpen = true,
+            isScanning = false,
+            selectedPackId = merged.packId,
+            groups = residualDups,
+            selectedRemoveEntryIds = residualDups.flatMap { g -> g.duplicates.map { it.entryId } }.toSet(),
+          )
+        }
       }.onFailure {
         _events.emit("整合失败：${it.message}")
       }
@@ -445,6 +576,166 @@ class IconPackManagerViewModel(private val repository: CraftIconRepository) : Vi
         items = remaining,
       )
       _events.emit("已彻底清理全部 $count 枚未绑定图标")
+    }
+  }
+
+  fun openDeduplicateCenter(packId: String? = null) {
+    _deduplicateState.value = DeduplicateCenterUiState(
+      isOpen = true,
+      isScanning = true,
+      selectedPackId = packId,
+      groups = emptyList(),
+      selectedRemoveEntryIds = emptySet(),
+    )
+    refreshDeduplicateScan(packId)
+  }
+
+  fun switchDeduplicatePack(packId: String?) {
+    _deduplicateState.update { it.copy(isScanning = true, selectedPackId = packId) }
+    refreshDeduplicateScan(packId)
+  }
+
+  fun closeDeduplicateCenter() {
+    _deduplicateState.value = DeduplicateCenterUiState()
+  }
+
+  private fun refreshDeduplicateScan(packId: String?) {
+    viewModelScope.launch {
+      val groups = repository.scanDuplicateIcons(packId)
+      val defaultSelected = groups.flatMap { g -> g.duplicates.map { it.entryId } }.toSet()
+      _deduplicateState.update {
+        it.copy(
+          isScanning = false,
+          selectedPackId = packId,
+          groups = groups,
+          selectedRemoveEntryIds = defaultSelected,
+        )
+      }
+    }
+  }
+
+  fun toggleDuplicateEntryRemoval(entryId: String) {
+    _deduplicateState.update { state ->
+      val next = state.selectedRemoveEntryIds.toMutableSet()
+      if (!next.add(entryId)) next.remove(entryId)
+      state.copy(selectedRemoveEntryIds = next)
+    }
+  }
+
+  fun applyAllDuplicateCleanup() {
+    val state = _deduplicateState.value
+    if (state.groups.isEmpty() || state.selectedRemoveEntryIds.isEmpty()) return
+    viewModelScope.launch {
+      _deduplicateState.update { it.copy(isScanning = true) }
+      val removed = repository.executeDuplicateCleanup(state.groups, state.selectedRemoveEntryIds)
+      val remaining = repository.scanDuplicateIcons(state.selectedPackId)
+      val defaultSelected = remaining.flatMap { g -> g.duplicates.map { it.entryId } }.toSet()
+      _deduplicateState.update {
+        it.copy(
+          isScanning = false,
+          groups = remaining,
+          selectedRemoveEntryIds = defaultSelected,
+        )
+      }
+      _events.emit("去重完成：已合并包名并清理 $removed 枚重复图标")
+    }
+  }
+
+  fun applySingleGroupDuplicateCleanup(group: DuplicateIconGroup) {
+    val ids = group.duplicates.map { it.entryId }.toSet()
+    viewModelScope.launch {
+      _deduplicateState.update { it.copy(isScanning = true) }
+      val removed = repository.executeDuplicateCleanup(listOf(group), ids)
+      val remaining = repository.scanDuplicateIcons(_deduplicateState.value.selectedPackId)
+      val defaultSelected = remaining.flatMap { g -> g.duplicates.map { it.entryId } }.toSet()
+      _deduplicateState.update {
+        it.copy(
+          isScanning = false,
+          groups = remaining,
+          selectedRemoveEntryIds = defaultSelected,
+        )
+      }
+      _events.emit("已清理该组 $removed 枚重复图标")
+    }
+  }
+
+  fun openQuickAppBind(initialPackIds: Set<String> = emptySet(), initialAppPackage: String? = null) {
+    val defaultApp = initialAppPackage ?: uiState.value.installedApps.firstOrNull()?.packageName
+    _quickBindState.value = QuickAppBindUiState(
+      isOpen = true,
+      isLoadingIcons = true,
+      targetAppPackage = defaultApp,
+      selectedPackIds = initialPackIds,
+      loadedIcons = emptyList(),
+      justBoundIconId = null,
+    )
+    reloadQuickBindIcons(initialPackIds)
+  }
+
+  fun closeQuickAppBind() {
+    _quickBindState.value = QuickAppBindUiState()
+  }
+
+  fun selectQuickBindTargetApp(packageName: String) {
+    _quickBindState.update { it.copy(targetAppPackage = packageName, justBoundIconId = null) }
+  }
+
+  fun setQuickBindPackIds(packIds: Set<String>) {
+    _quickBindState.update { it.copy(selectedPackIds = packIds, isLoadingIcons = true) }
+    reloadQuickBindIcons(packIds)
+  }
+
+  private fun reloadQuickBindIcons(packIds: Set<String>) {
+    viewModelScope.launch {
+      val icons = repository.loadCatalogIconsForPackIds(packIds.toList().takeIf { it.isNotEmpty() })
+      _quickBindState.update { it.copy(isLoadingIcons = false, loadedIcons = icons) }
+    }
+  }
+
+  fun quickBindCatalogItem(item: CatalogIconItem) {
+    val targetPkg = _quickBindState.value.targetAppPackage ?: return
+    viewModelScope.launch {
+      repository.quickAssociateCatalogItemToApp(item, targetPkg, setAsActive = true)
+      _quickBindState.update { state ->
+        val updatedIcons = state.loadedIcons.map { existing ->
+          when {
+            existing.id == item.id && !existing.mappedPackages.contains(targetPkg) -> {
+              existing.copy(mappedPackages = listOf(targetPkg) + existing.mappedPackages)
+            }
+            existing.id != item.id &&
+              existing.sourceType == com.example.domain.model.IconSourceType.IMPORTED_PACK &&
+              existing.category == item.category &&
+              existing.mappedPackages.contains(targetPkg) -> {
+              existing.copy(mappedPackages = existing.mappedPackages.filterNot { it == targetPkg })
+            }
+            else -> existing
+          }
+        }
+        state.copy(loadedIcons = updatedIcons, justBoundIconId = item.id)
+      }
+      val appLabel = uiState.value.installedApps.firstOrNull { it.packageName == targetPkg }?.appLabel ?: targetPkg
+      _events.emit("已将「${item.name}」快速关联到「$appLabel」并设为当前图标")
+    }
+  }
+
+  fun batchBindPackEntriesToApp(entries: List<Pair<String, String>>, targetPackageName: String) {
+    if (entries.isEmpty() || targetPackageName.isBlank()) return
+    viewModelScope.launch {
+      val count = repository.batchBindEntriesToApp(entries, targetPackageName, setFirstActive = true)
+      val appLabel = uiState.value.installedApps.firstOrNull { it.packageName == targetPackageName }?.appLabel ?: targetPackageName
+      _events.emit("已批量将 $count 枚图标关联到「$appLabel」并同步应用")
+    }
+  }
+
+  fun exportSinglePackZip(packId: String, uri: Uri) {
+    viewModelScope.launch {
+      repository.exportSingleManagedPackZip(packId, uri)
+        .onSuccess { fileName ->
+          _events.emit("已导出单包标准资源 ZIP：$fileName")
+        }
+        .onFailure { err ->
+          _events.emit("导出 ZIP 失败：${err.message ?: "写入异常"}")
+        }
     }
   }
 

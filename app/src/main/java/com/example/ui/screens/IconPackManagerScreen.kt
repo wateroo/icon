@@ -37,9 +37,14 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.DoneAll
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FilterList
+import androidx.compose.material.icons.rounded.FilterNone
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.FolderZip
+import androidx.compose.material.icons.rounded.Label
+import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.ManageSearch
 import androidx.compose.material.icons.rounded.Merge
 import androidx.compose.material.icons.rounded.PhotoLibrary
@@ -94,7 +99,9 @@ import com.example.domain.model.CatalogIconItem
 import com.example.domain.model.CraftStyleRecipe
 import com.example.domain.model.IconSourceType
 import com.example.domain.model.ManagedIconPackSummary
+import com.example.domain.model.PackCategoryPresets
 import com.example.ui.components.CatalogIconImage
+import com.example.ui.components.OriginalAppIconImage
 import com.example.ui.theme.LocalCraftPalette
 import com.example.ui.viewmodel.IconPackManagerUiState
 import com.example.ui.viewmodel.IconPackManagerViewModel
@@ -113,11 +120,15 @@ fun IconPackManagerScreen(
   val palette = LocalCraftPalette.current
   val importProgress by viewModel.importProgressState.collectAsStateWithLifecycle()
   val diagnosticState by viewModel.diagnosticState.collectAsStateWithLifecycle()
+  val deduplicateState by viewModel.deduplicateState.collectAsStateWithLifecycle()
+  val quickBindState by viewModel.quickBindState.collectAsStateWithLifecycle()
   var showSearch by remember { mutableStateOf(false) }
   var showMakerDialog by remember { mutableStateOf(false) }
   var showMergeDialog by remember { mutableStateOf(false) }
+  var mergePreselectedIds by remember { mutableStateOf<List<String>>(emptyList()) }
   var sortMenuOpen by remember { mutableStateOf(false) }
   var browsingPack by remember { mutableStateOf<ManagedIconPackSummary?>(null) }
+  var categorizingPackIds by remember { mutableStateOf<List<String>?>(null) }
 
   val packPicker = rememberLauncherForActivityResult(
     contract = ActivityResultContracts.OpenDocument(),
@@ -224,8 +235,29 @@ fun IconPackManagerScreen(
         QuickActionCapsule(
           icon = Icons.Rounded.Merge,
           label = "多包合并",
-          onClick = { showMergeDialog = true },
+          onClick = {
+            mergePreselectedIds = emptyList()
+            showMergeDialog = true
+          },
           testTag = "action_merge_packs",
+        )
+        QuickActionCapsule(
+          icon = Icons.Rounded.FilterNone,
+          label = "识别去重",
+          onClick = { viewModel.openDeduplicateCenter(null) },
+          testTag = "action_dedup_center",
+        )
+        QuickActionCapsule(
+          icon = Icons.Rounded.Link,
+          label = "快绑 App",
+          onClick = { viewModel.openQuickAppBind() },
+          testTag = "action_quick_app_bind",
+        )
+        QuickActionCapsule(
+          icon = Icons.Rounded.Label,
+          label = if (uiState.isMultiSelectMode) "完成归类" else "批量归类",
+          onClick = { viewModel.toggleMultiSelectMode() },
+          testTag = "action_batch_categorize",
         )
         QuickActionCapsule(
           icon = Icons.Rounded.ManageSearch,
@@ -316,6 +348,118 @@ fun IconPackManagerScreen(
         }
       }
 
+      Row(
+        modifier = Modifier
+          .fillMaxWidth()
+          .horizontalScroll(rememberScrollState())
+          .padding(horizontal = 16.dp, vertical = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        uiState.availableCategories.forEach { cat ->
+          FilterChip(
+            selected = uiState.categoryFilter == cat,
+            onClick = { viewModel.selectCategoryFilter(cat) },
+            label = { Text(cat, maxLines = 1) },
+            colors = FilterChipDefaults.filterChipColors(
+              selectedContainerColor = palette.accentSoft,
+              selectedLabelColor = palette.accent,
+            ),
+          )
+        }
+      }
+
+      AnimatedVisibility(visible = uiState.isMultiSelectMode) {
+        Surface(
+          shape = RoundedCornerShape(14.dp),
+          color = palette.cardSurface,
+          border = BorderStroke(1.dp, palette.accent.copy(alpha = 0.4f)),
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 4.dp),
+        ) {
+          Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Text(
+                text = "已选中 ${uiState.selectedPackIds.size} 个图标包",
+                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                color = palette.accent,
+              )
+              Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                TextButton(onClick = { viewModel.selectAllVisiblePacks() }) {
+                  Text("全选当前", style = MaterialTheme.typography.labelSmall)
+                }
+                TextButton(onClick = { viewModel.toggleMultiSelectMode(false) }) {
+                  Text("退出", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
+                }
+              }
+            }
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              OutlinedButton(
+                onClick = {
+                  if (uiState.selectedPackIds.isNotEmpty()) {
+                    categorizingPackIds = uiState.selectedPackIds.toList()
+                  }
+                },
+                enabled = uiState.selectedPackIds.isNotEmpty(),
+              ) {
+                Icon(Icons.Rounded.Label, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("批量归类")
+              }
+              OutlinedButton(
+                onClick = {
+                  viewModel.openQuickAppBind(initialPackIds = uiState.selectedPackIds)
+                },
+                enabled = uiState.selectedPackIds.isNotEmpty(),
+              ) {
+                Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("快绑 App")
+              }
+              OutlinedButton(
+                onClick = {
+                  mergePreselectedIds = uiState.selectedPackIds.toList()
+                  showMergeDialog = true
+                },
+                enabled = uiState.selectedPackIds.size >= 2,
+              ) {
+                Icon(Icons.Rounded.Merge, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("合并所选")
+              }
+              OutlinedButton(
+                onClick = { viewModel.batchSetPacksEnabled(uiState.selectedPackIds.toList(), true) },
+                enabled = uiState.selectedPackIds.isNotEmpty(),
+              ) {
+                Text("启用")
+              }
+              OutlinedButton(
+                onClick = { viewModel.batchSetPacksEnabled(uiState.selectedPackIds.toList(), false) },
+                enabled = uiState.selectedPackIds.isNotEmpty(),
+              ) {
+                Text("停用")
+              }
+              OutlinedButton(
+                onClick = { viewModel.batchDeleteLocalPacks(uiState.selectedPackIds.toList()) },
+                enabled = uiState.selectedPackIds.any { !it.startsWith("installed:") },
+              ) {
+                Text("删除本地包", color = palette.textSecondary)
+              }
+            }
+          }
+        }
+      }
+
       if (importProgress.isBusy) {
         Column(
           modifier = Modifier
@@ -382,10 +526,16 @@ fun IconPackManagerScreen(
           items(uiState.packs, key = { it.packId }) { pack ->
             ManagedPackCard(
               pack = pack,
+              isMultiSelectMode = uiState.isMultiSelectMode,
+              isSelected = uiState.selectedPackIds.contains(pack.packId),
+              onToggleSelect = { viewModel.togglePackSelection(pack.packId) },
+              onAssignCategory = { categorizingPackIds = listOf(pack.packId) },
               onToggleEnabled = { viewModel.togglePackEnabled(pack.packId, it) },
               onSetPreferred = { viewModel.setPreferred(pack.packId) },
               onCloneInstalled = { viewModel.cloneInstalledPack(pack.packageName) },
               onBrowseIcons = { browsingPack = pack },
+              onQuickBind = { viewModel.openQuickAppBind(initialPackIds = setOf(pack.packId)) },
+              onDeduplicate = { viewModel.openDeduplicateCenter(pack.packId) },
               onDiagnose = { viewModel.openDiagnostics(pack.packId) },
               onPrune = { viewModel.pruneRedundant(pack.packId) },
               onDelete = { viewModel.deletePack(pack.packId) },
@@ -407,10 +557,29 @@ fun IconPackManagerScreen(
   if (showMergeDialog) {
     MergePacksDialog(
       allPacks = uiState.allPacks,
+      initialSelectedIds = mergePreselectedIds,
       onDismiss = { showMergeDialog = false },
-      onConfirmMerge = { ids, name, dedup, keepOnlyMapped, prune, disableSrc, deleteSrc, setPref ->
-        viewModel.mergePacks(ids, name, dedup, keepOnlyMapped, prune, disableSrc, deleteSrc, setPref)
+      onConfirmMerge = { ids, name, dedup, keepOnlyMapped, prune, disableSrc, deleteSrc, setPref, singlePerApp ->
+        viewModel.mergePacks(ids, name, dedup, keepOnlyMapped, prune, disableSrc, deleteSrc, setPref, singlePerApp)
         showMergeDialog = false
+      },
+    )
+  }
+
+  categorizingPackIds?.let { targetIds ->
+    val currentCategory = if (targetIds.size == 1) {
+      uiState.allPacks.firstOrNull { it.packId == targetIds.first() }?.categoryTag.orEmpty()
+    } else {
+      ""
+    }
+    PackCategoryPickerDialog(
+      packCount = targetIds.size,
+      existingCategories = uiState.availableCategories.filter { it != "全部分类" && it != "未归类" },
+      initialCategory = currentCategory,
+      onDismiss = { categorizingPackIds = null },
+      onConfirm = { chosenCat ->
+        viewModel.assignCategoryToPacks(targetIds, chosenCat)
+        categorizingPackIds = null
       },
     )
   }
@@ -433,6 +602,27 @@ fun IconPackManagerScreen(
       repository = repository,
       viewModel = viewModel,
       onDismiss = { viewModel.closeDiagnostics() },
+    )
+  }
+
+  if (deduplicateState.isOpen) {
+    DeduplicateCenterSheet(
+      state = deduplicateState,
+      localPacks = uiState.allPacks.filter { !it.isInstalledSystemPack },
+      repository = repository,
+      viewModel = viewModel,
+      onDismiss = { viewModel.closeDeduplicateCenter() },
+    )
+  }
+
+  if (quickBindState.isOpen) {
+    QuickAppBindSheet(
+      state = quickBindState,
+      allPacks = uiState.allPacks,
+      installedApps = uiState.installedApps,
+      repository = repository,
+      viewModel = viewModel,
+      onDismiss = { viewModel.closeQuickAppBind() },
     )
   }
 }
@@ -468,10 +658,16 @@ private fun QuickActionCapsule(
 @Composable
 private fun ManagedPackCard(
   pack: ManagedIconPackSummary,
+  isMultiSelectMode: Boolean,
+  isSelected: Boolean,
+  onToggleSelect: () -> Unit,
+  onAssignCategory: () -> Unit,
   onToggleEnabled: (Boolean) -> Unit,
   onSetPreferred: () -> Unit,
   onCloneInstalled: () -> Unit,
   onBrowseIcons: () -> Unit,
+  onQuickBind: () -> Unit,
+  onDeduplicate: () -> Unit,
   onDiagnose: () -> Unit,
   onPrune: () -> Unit,
   onDelete: () -> Unit,
@@ -480,6 +676,7 @@ private fun ManagedPackCard(
   val sourceLabel = when (pack.sourceType) {
     "INSTALLED" -> "设备已安装"
     "IMPORTED_APK" -> "APK/ZIP 导入"
+    "IMPORTED_FOLDER" -> "文件夹导入"
     "CLONED_INSTALLED" -> "本地可编辑副本"
     "MERGED_PACK" -> "多包整合"
     "CUSTOM_STUDIO" -> "工坊自制"
@@ -489,12 +686,13 @@ private fun ManagedPackCard(
   Surface(
     modifier = Modifier
       .fillMaxWidth()
+      .then(if (isMultiSelectMode) Modifier.clickable(onClick = onToggleSelect) else Modifier)
       .testTag("pack_card_${pack.packId}"),
     shape = RoundedCornerShape(16.dp),
-    color = palette.cardSurface,
+    color = if (isSelected) palette.accentSoft.copy(alpha = 0.25f) else palette.cardSurface,
     border = BorderStroke(
-      width = if (pack.isPreferred) 1.2.dp else 0.8.dp,
-      color = if (pack.isPreferred) palette.accent.copy(alpha = 0.55f) else palette.hairline,
+      width = if (isSelected || pack.isPreferred) 1.2.dp else 0.8.dp,
+      color = if (isSelected || pack.isPreferred) palette.accent.copy(alpha = 0.6f) else palette.hairline,
     ),
   ) {
     Column(modifier = Modifier.padding(16.dp)) {
@@ -504,6 +702,13 @@ private fun ManagedPackCard(
         verticalAlignment = Alignment.CenterVertically,
       ) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+          if (isMultiSelectMode) {
+            Checkbox(
+              checked = isSelected,
+              onCheckedChange = { onToggleSelect() },
+            )
+            Spacer(modifier = Modifier.width(4.dp))
+          }
           Box(
             modifier = Modifier
               .size(40.dp)
@@ -542,14 +747,43 @@ private fun ManagedPackCard(
                 )
               }
             }
-            Spacer(modifier = Modifier.height(2.dp))
-            Text(
-              text = "${pack.packageName} · ${pack.iconCount} 枚图标 · 匹配 ${pack.matchedAppCount} 个应用",
-              style = MaterialTheme.typography.bodySmall,
-              color = palette.textSecondary,
-              maxLines = 1,
-              overflow = TextOverflow.Ellipsis,
-            )
+            Spacer(modifier = Modifier.height(3.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+              Surface(
+                shape = RoundedCornerShape(6.dp),
+                color = if (pack.categoryTag.isNotBlank()) palette.accentSoft else palette.segmentedTrack,
+                modifier = Modifier
+                  .clip(RoundedCornerShape(6.dp))
+                  .clickable(onClick = onAssignCategory),
+              ) {
+                Row(
+                  modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  Icon(
+                    imageVector = Icons.Rounded.Label,
+                    contentDescription = "归类标签",
+                    tint = if (pack.categoryTag.isNotBlank()) palette.accent else palette.textTertiary,
+                    modifier = Modifier.size(11.dp),
+                  )
+                  Spacer(modifier = Modifier.width(3.dp))
+                  Text(
+                    text = pack.categoryTag.ifBlank { "点击归类" },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (pack.categoryTag.isNotBlank()) palette.accent else palette.textSecondary,
+                    maxLines = 1,
+                  )
+                }
+              }
+              Spacer(modifier = Modifier.width(6.dp))
+              Text(
+                text = "${pack.iconCount} 枚 · 匹配 ${pack.matchedAppCount} 个应用",
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
           }
         }
         Switch(
@@ -598,6 +832,11 @@ private fun ManagedPackCard(
             Text("首选生效中", style = MaterialTheme.typography.labelMedium, color = palette.accent)
           }
         }
+        TextButton(onClick = onQuickBind) {
+          Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(14.dp), tint = palette.accent)
+          Spacer(modifier = Modifier.width(3.dp))
+          Text("快绑App", style = MaterialTheme.typography.labelMedium, color = palette.accent)
+        }
         if (pack.isInstalledSystemPack) {
           TextButton(onClick = onCloneInstalled) {
             Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp), tint = palette.textPrimary)
@@ -609,6 +848,13 @@ private fun ManagedPackCard(
             Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(14.dp), tint = palette.textPrimary)
             Spacer(modifier = Modifier.width(4.dp))
             Text("管理图标", style = MaterialTheme.typography.labelMedium, color = palette.textPrimary)
+          }
+          if (pack.sourceType == "MERGED_PACK" || pack.duplicateCount > 0) {
+            TextButton(onClick = onDeduplicate) {
+              Icon(Icons.Rounded.FilterNone, contentDescription = null, modifier = Modifier.size(14.dp), tint = palette.accent)
+              Spacer(modifier = Modifier.width(3.dp))
+              Text("识别去重", style = MaterialTheme.typography.labelMedium, color = palette.accent)
+            }
           }
           if (pack.redundantCount > 0) {
             TextButton(onClick = onDiagnose) {
@@ -630,8 +876,72 @@ private fun ManagedPackCard(
 }
 
 @Composable
+private fun PackCategoryPickerDialog(
+  packCount: Int,
+  existingCategories: List<String>,
+  initialCategory: String,
+  onDismiss: () -> Unit,
+  onConfirm: (String) -> Unit,
+) {
+  val palette = LocalCraftPalette.current
+  var customText by remember { mutableStateOf(initialCategory) }
+  val candidates = remember(existingCategories) {
+    (listOf("未归类") + existingCategories + PackCategoryPresets.defaults).distinct()
+  }
+
+  AlertDialog(
+    onDismissRequest = onDismiss,
+    containerColor = palette.cardSurface,
+    title = { Text(if (packCount > 1) "批量归类 $packCount 个图标包" else "选择图标包分类标签") },
+    text = {
+      Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text("快速点选预设分类或输入自定义分组名：", style = MaterialTheme.typography.bodySmall, color = palette.textSecondary)
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          candidates.forEach { cat ->
+            val selected = (cat == "未归类" && customText.isBlank()) || customText == cat
+            FilterChip(
+              selected = selected,
+              onClick = { customText = if (cat == "未归类") "" else cat },
+              label = { Text(cat, maxLines = 1) },
+              colors = FilterChipDefaults.filterChipColors(
+                selectedContainerColor = palette.accentSoft,
+                selectedLabelColor = palette.accent,
+              ),
+            )
+          }
+        }
+        OutlinedTextField(
+          value = customText,
+          onValueChange = { customText = it },
+          label = { Text("自定义分类名称（留空即取消归类）") },
+          singleLine = true,
+          modifier = Modifier.fillMaxWidth(),
+        )
+      }
+    },
+    confirmButton = {
+      Button(
+        onClick = { onConfirm(customText.trim()) },
+        colors = ButtonDefaults.buttonColors(containerColor = palette.accent),
+      ) {
+        Text("应用分类")
+      }
+    },
+    dismissButton = {
+      TextButton(onClick = onDismiss) { Text("取消") }
+    },
+  )
+}
+
+@Composable
 private fun MergePacksDialog(
   allPacks: List<ManagedIconPackSummary>,
+  initialSelectedIds: List<String> = emptyList(),
   onDismiss: () -> Unit,
   onConfirmMerge: (
     selectedIds: List<String>,
@@ -642,12 +952,14 @@ private fun MergePacksDialog(
     disableSourcePacks: Boolean,
     deleteSourcePacks: Boolean,
     setAsPreferred: Boolean,
+    enforceSingleIconPerApp: Boolean,
   ) -> Unit,
 ) {
   val palette = LocalCraftPalette.current
-  val selectedOrder = remember { mutableStateListOf<String>() }
+  val selectedOrder = remember { mutableStateListOf<String>().apply { addAll(initialSelectedIds) } }
   var mergedName by remember { mutableStateOf("匠心整合图标包") }
   var dedupByHash by remember { mutableStateOf(true) }
+  var enforceSingleIconPerApp by remember { mutableStateOf(true) }
   var keepOnlyMapped by remember { mutableStateOf(true) }
   var pruneUnmatched by remember { mutableStateOf(false) }
   var setAsPreferred by remember { mutableStateOf(true) }
@@ -675,7 +987,7 @@ private fun MergePacksDialog(
         if (allPacks.size < 2) {
           Text("至少需要 2 个图标包（可先导入 APK 或保留已安装图标包）", color = palette.accent, style = MaterialTheme.typography.bodySmall)
         } else {
-          LazyColumn(modifier = Modifier.height(180.dp)) {
+          LazyColumn(modifier = Modifier.height(160.dp)) {
             items(allPacks, key = { it.packId }) { p ->
               val idx = selectedOrder.indexOf(p.packId)
               val checked = idx >= 0
@@ -792,7 +1104,16 @@ private fun MergePacksDialog(
         ) {
           Checkbox(checked = dedupByHash, onCheckedChange = { dedupByHash = it })
           Spacer(modifier = Modifier.width(4.dp))
-          Text("跨包比对图片 SHA-256 去重并合并包名映射", style = MaterialTheme.typography.bodySmall)
+          Text("跨包比对 SHA-256 与视觉相似去重并合并包名", style = MaterialTheme.typography.bodySmall)
+        }
+
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          modifier = Modifier.fillMaxWidth().clickable { enforceSingleIconPerApp = !enforceSingleIconPerApp },
+        ) {
+          Checkbox(checked = enforceSingleIconPerApp, onCheckedChange = { enforceSingleIconPerApp = it })
+          Spacer(modifier = Modifier.width(4.dp))
+          Text("每个 App 仅保留 1 枚最优图标 (防同应用重复)", style = MaterialTheme.typography.bodySmall, color = palette.textPrimary)
         }
 
         Row(
@@ -829,6 +1150,7 @@ private fun MergePacksDialog(
             disableSourcePacks,
             deleteSourcePacks,
             setAsPreferred,
+            enforceSingleIconPerApp,
           )
         },
         enabled = selectedOrder.size >= 2,
@@ -858,6 +1180,9 @@ private fun PackIconsBrowserSheet(
   var query by remember { mutableStateOf("") }
   var filterTab by remember { mutableStateOf(0) } // 0: 全部, 1: 已绑定, 2: 未绑定
   var remappingIcon by remember { mutableStateOf<ManagedPackIconEntity?>(null) }
+  var batchSelectMode by remember { mutableStateOf(false) }
+  val selectedIconIds = remember { mutableStateListOf<String>() }
+  var showBatchBindDialog by remember { mutableStateOf(false) }
   var showCleanUnmappedConfirm by remember { mutableStateOf(false) }
 
   val mappedIcons = remember(icons) {
@@ -884,6 +1209,14 @@ private fun PackIconsBrowserSheet(
     }
   }
 
+  val zipExportLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.CreateDocument("application/zip"),
+  ) { uri ->
+    if (uri != null) {
+      viewModel.exportSinglePackZip(pack.packId, uri)
+    }
+  }
+
   ModalBottomSheet(
     onDismissRequest = onDismiss,
     containerColor = palette.cardSurface,
@@ -894,45 +1227,95 @@ private fun PackIconsBrowserSheet(
         .padding(horizontal = 16.dp)
         .padding(bottom = 24.dp),
     ) {
+      Column(modifier = Modifier.fillMaxWidth()) {
+        Text(
+          text = "${pack.name} · 图标管理",
+          style = MaterialTheme.typography.titleMedium,
+          color = palette.textPrimary,
+        )
+        Text(
+          text = "共 ${icons.size} 枚 (已绑定 ${mappedIcons.size} · 未绑定 ${unmappedIcons.size})",
+          style = MaterialTheme.typography.labelSmall,
+          color = palette.textSecondary,
+        )
+      }
+      Spacer(modifier = Modifier.height(6.dp))
       Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
+        modifier = Modifier
+          .fillMaxWidth()
+          .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
         verticalAlignment = Alignment.CenterVertically,
       ) {
-        Column(modifier = Modifier.weight(1f)) {
-          Text(
-            text = "${pack.name} · 图标管理",
-            style = MaterialTheme.typography.titleMedium,
-            color = palette.textPrimary,
-          )
-          Text(
-            text = "共 ${icons.size} 枚 (已绑定 ${mappedIcons.size} · 未绑定 ${unmappedIcons.size})",
-            style = MaterialTheme.typography.labelSmall,
-            color = palette.textSecondary,
-          )
+        TextButton(
+          onClick = {
+            batchSelectMode = !batchSelectMode
+            if (!batchSelectMode) selectedIconIds.clear()
+          },
+          colors = ButtonDefaults.textButtonColors(contentColor = palette.accent),
+        ) {
+          Icon(Icons.Rounded.DoneAll, contentDescription = null, modifier = Modifier.size(14.dp))
+          Spacer(modifier = Modifier.width(3.dp))
+          Text(if (batchSelectMode) "取消批选" else "批选绑App", style = MaterialTheme.typography.labelSmall)
+        }
+        TextButton(
+          onClick = {
+            onDismiss()
+            viewModel.openDeduplicateCenter(pack.packId)
+          },
+          colors = ButtonDefaults.textButtonColors(contentColor = palette.accent),
+        ) {
+          Icon(Icons.Rounded.FilterNone, contentDescription = null, modifier = Modifier.size(14.dp))
+          Spacer(modifier = Modifier.width(3.dp))
+          Text("去重", style = MaterialTheme.typography.labelSmall)
+        }
+        TextButton(
+          onClick = {
+            val safeName = pack.name.replace(Regex("[^\\w\\u4e00-\\u9fa5-]"), "_").ifBlank { "icon_pack" }
+            zipExportLauncher.launch("${safeName}_pack.zip")
+          },
+          colors = ButtonDefaults.textButtonColors(contentColor = palette.accent),
+          modifier = Modifier.testTag("export_single_pack_zip_${pack.packId}"),
+        ) {
+          Icon(Icons.Rounded.FolderZip, contentDescription = null, modifier = Modifier.size(14.dp))
+          Spacer(modifier = Modifier.width(3.dp))
+          Text("导出ZIP", style = MaterialTheme.typography.labelSmall)
         }
         if (unmappedIcons.isNotEmpty()) {
-          Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            TextButton(
-              onClick = {
-                onDismiss()
-                viewModel.openDiagnostics(pack.packId)
-              },
-              colors = ButtonDefaults.textButtonColors(contentColor = palette.accent),
-            ) {
-              Icon(Icons.Rounded.ManageSearch, contentDescription = null, modifier = Modifier.size(14.dp))
-              Spacer(modifier = Modifier.width(2.dp))
-              Text("诊断修复", style = MaterialTheme.typography.labelSmall)
-            }
-            TextButton(
-              onClick = { showCleanUnmappedConfirm = true },
-              colors = ButtonDefaults.textButtonColors(contentColor = palette.textTertiary),
-            ) {
-              Icon(Icons.Rounded.DeleteOutline, contentDescription = null, modifier = Modifier.size(14.dp))
-              Spacer(modifier = Modifier.width(2.dp))
-              Text("清理未绑定", style = MaterialTheme.typography.labelSmall)
-            }
+          TextButton(
+            onClick = {
+              onDismiss()
+              viewModel.openDiagnostics(pack.packId)
+            },
+            colors = ButtonDefaults.textButtonColors(contentColor = palette.accent),
+          ) {
+            Icon(Icons.Rounded.ManageSearch, contentDescription = null, modifier = Modifier.size(14.dp))
+            Spacer(modifier = Modifier.width(3.dp))
+            Text("诊断", style = MaterialTheme.typography.labelSmall)
           }
+          TextButton(
+            onClick = { showCleanUnmappedConfirm = true },
+            colors = ButtonDefaults.textButtonColors(contentColor = palette.textTertiary),
+          ) {
+            Icon(Icons.Rounded.DeleteOutline, contentDescription = null, modifier = Modifier.size(14.dp))
+            Spacer(modifier = Modifier.width(3.dp))
+            Text("清未绑", style = MaterialTheme.typography.labelSmall)
+          }
+        }
+      }
+
+      if (batchSelectMode) {
+        Spacer(modifier = Modifier.height(6.dp))
+        Button(
+          onClick = { showBatchBindDialog = true },
+          enabled = selectedIconIds.isNotEmpty(),
+          colors = ButtonDefaults.buttonColors(containerColor = palette.accent),
+          shape = RoundedCornerShape(10.dp),
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(16.dp))
+          Spacer(modifier = Modifier.width(6.dp))
+          Text("将选中的 ${selectedIconIds.size} 枚图标关联到指定 App")
         }
       }
 
@@ -987,6 +1370,7 @@ private fun PackIconsBrowserSheet(
         verticalArrangement = Arrangement.spacedBy(8.dp),
       ) {
         items(filtered, key = { it.entryId }) { icon ->
+          val isChecked = selectedIconIds.contains(icon.entryId)
           val catalogItem = remember(icon) {
             CatalogIconItem(
               id = "browse_${icon.entryId}",
@@ -1002,13 +1386,30 @@ private fun PackIconsBrowserSheet(
           }
           Surface(
             shape = RoundedCornerShape(12.dp),
-            color = palette.canvasBackground,
-            border = BorderStroke(0.6.dp, palette.hairline),
+            color = if (isChecked) palette.accentSoft.copy(alpha = 0.35f) else palette.canvasBackground,
+            border = BorderStroke(if (isChecked) 1.dp else 0.6.dp, if (isChecked) palette.accent else palette.hairline),
+            modifier = Modifier.then(
+              if (batchSelectMode) {
+                Modifier.clickable {
+                  if (isChecked) selectedIconIds.remove(icon.entryId) else selectedIconIds.add(icon.entryId)
+                }
+              } else {
+                Modifier
+              },
+            ),
           ) {
             Row(
               modifier = Modifier.fillMaxWidth().padding(10.dp),
               verticalAlignment = Alignment.CenterVertically,
             ) {
+              if (batchSelectMode) {
+                Checkbox(
+                  checked = isChecked,
+                  onCheckedChange = {
+                    if (it) selectedIconIds.add(icon.entryId) else selectedIconIds.remove(icon.entryId)
+                  },
+                )
+              }
               CatalogIconImage(
                 item = catalogItem,
                 recipe = CraftStyleRecipe(),
@@ -1065,6 +1466,66 @@ private fun PackIconsBrowserSheet(
       },
       dismissButton = {
         TextButton(onClick = { showCleanUnmappedConfirm = false }) { Text("取消") }
+      },
+    )
+  }
+
+  if (showBatchBindDialog) {
+    var appQuery by remember { mutableStateOf("") }
+    val matchingApps = remember(installedApps, appQuery) {
+      if (appQuery.isBlank()) installedApps.take(30)
+      else installedApps.filter { PinyinSearchUtil.matches(it.pinyinKey, appQuery) }.take(30)
+    }
+
+    AlertDialog(
+      onDismissRequest = { showBatchBindDialog = false },
+      containerColor = palette.cardSurface,
+      title = { Text("将 ${selectedIconIds.size} 枚图标关联到指定 App") },
+      text = {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          OutlinedTextField(
+            value = appQuery,
+            onValueChange = { appQuery = it },
+            label = { Text("搜索本机应用快速关联") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+          )
+          LazyColumn(modifier = Modifier.height(220.dp)) {
+            items(matchingApps, key = { it.packageName }) { app ->
+              Row(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .clip(RoundedCornerShape(8.dp))
+                  .clickable {
+                    viewModel.batchBindPackEntriesToApp(
+                      entries = selectedIconIds.map { it to pack.packId },
+                      targetPackageName = app.packageName,
+                    )
+                    selectedIconIds.clear()
+                    batchSelectMode = false
+                    showBatchBindDialog = false
+                  }
+                  .padding(vertical = 6.dp, horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                OriginalAppIconImage(
+                  packageName = app.packageName,
+                  contentDescription = app.appLabel,
+                  repository = repository,
+                  modifier = Modifier.size(28.dp),
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                  Text(app.appLabel, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                  Text(app.packageName, style = MaterialTheme.typography.labelSmall, color = palette.textTertiary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+              }
+            }
+          }
+        }
+      },
+      confirmButton = {
+        TextButton(onClick = { showBatchBindDialog = false }) { Text("取消") }
       },
     )
   }

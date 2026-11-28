@@ -34,13 +34,20 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -71,9 +78,14 @@ import com.example.ui.viewmodel.IconPackManagerViewModel
 import com.example.ui.viewmodel.MyPackExportViewModel
 import com.example.ui.viewmodel.StudioViewModel
 import com.example.ui.viewmodel.WorkbenchViewModel
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
+
+  private val incomingEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
@@ -93,13 +105,17 @@ class MainActivity : ComponentActivity() {
       }
 
       CraftIconTheme(darkTheme = darkTheme) {
-        CraftStudioRoot(container = appContainer)
+        CraftStudioRoot(
+          container = appContainer,
+          incomingEvents = incomingEvents.asSharedFlow(),
+        )
       }
     }
   }
 
   override fun onNewIntent(intent: Intent) {
     super.onNewIntent(intent)
+    setIntent(intent)
     val appContainer = (application as CraftIconApp).container
     handleIncomingShareIntent(intent, appContainer)
   }
@@ -112,20 +128,61 @@ class MainActivity : ComponentActivity() {
       @Suppress("DEPRECATION")
       intent.getParcelableExtra(Intent.EXTRA_STREAM)
     }
-    if (streamUri != null && intent.type?.contains("svg") == true) {
-      lifecycleScope.launch {
+    if (streamUri == null) return
+
+    val mime = intent.type?.lowercase().orEmpty()
+    val pathHint = (contentResolver.getType(streamUri)?.lowercase().orEmpty()) + " " +
+      (streamUri.lastPathSegment?.lowercase().orEmpty())
+    val looksLikeVector = mime.contains("svg") ||
+      mime.contains("xml") ||
+      pathHint.contains("svg") ||
+      pathHint.endsWith(".xml")
+    val looksLikeRaster = mime.startsWith("image/") ||
+      pathHint.contains("image/") ||
+      pathHint.endsWith(".png") ||
+      pathHint.endsWith(".webp") ||
+      pathHint.endsWith(".jpg") ||
+      pathHint.endsWith(".jpeg")
+
+    lifecycleScope.launch {
+      if (looksLikeVector) {
         container.repository.importVectorFromUri(streamUri)
+          .onSuccess { item ->
+            incomingEvents.emit("已接收分享矢量「${item.name}」并加入图标库")
+          }
+          .onFailure { err ->
+            if (looksLikeRaster) {
+              container.repository.importSharedImageUri(streamUri)
+                .onSuccess { name -> incomingEvents.emit("已接收分享图片「$name」并加入图标库") }
+                .onFailure { incomingEvents.emit("导入分享图标失败：${err.message ?: "格式不支持"}") }
+            } else {
+              incomingEvents.emit("导入分享矢量失败：${err.message ?: "格式不支持"}")
+            }
+          }
+      } else if (looksLikeRaster) {
+        container.repository.importSharedImageUri(streamUri)
+          .onSuccess { name ->
+            incomingEvents.emit("已接收分享图片「$name」并加入图标库")
+          }
+          .onFailure { err ->
+            incomingEvents.emit("导入分享图片失败：${err.message ?: "无法解码"}")
+          }
       }
     }
   }
 }
 
 @Composable
-private fun CraftStudioRoot(container: AppContainer) {
+private fun CraftStudioRoot(
+  container: AppContainer,
+  incomingEvents: SharedFlow<String>,
+) {
   val navController = rememberNavController()
   val navBackStackEntry by navController.currentBackStackEntryAsState()
   val destination = navBackStackEntry?.destination
   val snackbarHostState = remember { SnackbarHostState() }
+  val lifecycleOwner = LocalLifecycleOwner.current
+  val rootScope = rememberCoroutineScope()
 
   val appsViewModel: AppsAndVaultViewModel = viewModel(
     factory = AppsAndVaultViewModel.Factory(container.repository),
@@ -142,15 +199,32 @@ private fun CraftStudioRoot(container: AppContainer) {
 
   LaunchedEffect(Unit) {
     launch { appsViewModel.events.collect { snackbarHostState.showSnackbar(it) } }
-  }
-  LaunchedEffect(Unit) {
     launch { iconPackViewModel.events.collect { snackbarHostState.showSnackbar(it) } }
-  }
-  LaunchedEffect(Unit) {
     launch { studioViewModel.events.collect { snackbarHostState.showSnackbar(it) } }
-  }
-  LaunchedEffect(Unit) {
     launch { exportViewModel.events.collect { snackbarHostState.showSnackbar(it) } }
+    launch { incomingEvents.collect { snackbarHostState.showSnackbar(it) } }
+  }
+
+  var hasResumedOnce by remember { mutableStateOf(false) }
+  DisposableEffect(lifecycleOwner) {
+    val observer = LifecycleEventObserver { _, event ->
+      if (event == Lifecycle.Event.ON_RESUME) {
+        if (!hasResumedOnce) {
+          hasResumedOnce = true
+        } else {
+          rootScope.launch {
+            val changed = container.repository.syncNewOrRemovedAppsIfNeeded()
+            if (changed > 0) {
+              snackbarHostState.showSnackbar("检测到应用增删变化，已轻量同步 $changed 项")
+            }
+          }
+        }
+      }
+    }
+    lifecycleOwner.lifecycle.addObserver(observer)
+    onDispose {
+      lifecycleOwner.lifecycle.removeObserver(observer)
+    }
   }
 
   val isTopTab = destination?.hasRoute<AppsRoute>() == true ||

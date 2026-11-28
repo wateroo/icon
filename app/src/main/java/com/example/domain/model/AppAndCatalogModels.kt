@@ -60,6 +60,7 @@ data class IconStyleCandidate(
   val vectorAssetId: String? = null,
   val imagePath: String? = null,
   val override: IconLayerOverride? = null,
+  val sha256: String = "",
 )
 
 @Immutable
@@ -136,6 +137,7 @@ data class ApkBuildProgress(
   val totalCount: Int = 0,
   val currentAppName: String = "",
   val outputPathLabel: String = "",
+  val outputContentUri: String? = null,
   val errorMessage: String? = null,
 ) {
   val fraction: Float
@@ -157,6 +159,7 @@ data class ManagedIconPackSummary(
   val isPreferred: Boolean,
   val updatedAtMillis: Long,
   val isInstalledSystemPack: Boolean = false,
+  val categoryTag: String = "",
 )
 
 @Immutable
@@ -180,6 +183,47 @@ data class UnmappedIconDiagnosticItem(
 ) {
   val topSuggestion: InferredAppSuggestion? get() = suggestions.firstOrNull()
   val hasHighConfidence: Boolean get() = (topSuggestion?.confidenceScore ?: 0) >= 80
+}
+
+enum class DuplicateReason(val label: String) {
+  EXACT_HASH("完全相同文件"),
+  VISUAL_SIMILAR("视觉相似/同图不同尺寸"),
+  SAME_APP_MULTIPLE("同一应用多枚图标"),
+}
+
+@Immutable
+data class DuplicateIconMember(
+  val entryId: String,
+  val packId: String,
+  val packName: String,
+  val drawableName: String,
+  val title: String,
+  val imagePath: String?,
+  val sha256: String,
+  val mappedPackages: List<String>,
+  val widthPx: Int,
+  val heightPx: Int,
+  val isKeepPrimary: Boolean,
+)
+
+@Immutable
+data class DuplicateIconGroup(
+  val groupId: String,
+  val reason: DuplicateReason,
+  val detailLabel: String,
+  val primary: DuplicateIconMember,
+  val duplicates: List<DuplicateIconMember>,
+)
+
+object PackCategoryPresets {
+  val defaults = listOf(
+    "拟物/立体",
+    "扁平/简约",
+    "线性/极简",
+    "系统补充",
+    "经典/怀旧",
+    "备用/归档",
+  )
 }
 
 

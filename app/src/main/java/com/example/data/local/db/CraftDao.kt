@@ -78,6 +78,15 @@ interface CraftDao {
   @Query("SELECT * FROM managed_pack_icons WHERE packId = :packId")
   suspend fun getIconsForPack(packId: String): List<ManagedPackIconEntity>
 
+  @Query("SELECT * FROM managed_pack_icons WHERE entryId = :entryId LIMIT 1")
+  suspend fun getIconEntryById(entryId: String): ManagedPackIconEntity?
+
+  @Query("SELECT packId, drawableName, title, mappedPackagesJson, sha256 FROM managed_pack_icons")
+  suspend fun getAllPackIconLiteRows(): List<PackIconLiteRow>
+
+  @Query("SELECT * FROM managed_pack_icons WHERE packId = :packId AND mappedPackagesJson LIKE '%' || :packageToken || '%'")
+  suspend fun findIconsContainingPackage(packId: String, packageToken: String): List<ManagedPackIconEntity>
+
   @Insert(onConflict = OnConflictStrategy.REPLACE)
   suspend fun upsertManagedIcons(icons: List<ManagedPackIconEntity>)
 
@@ -90,4 +99,12 @@ interface CraftDao {
   @Query("DELETE FROM managed_pack_icons WHERE entryId IN (:entryIds)")
   suspend fun deleteIconEntries(entryIds: List<String>)
 }
+
+data class PackIconLiteRow(
+  val packId: String,
+  val drawableName: String,
+  val title: String,
+  val mappedPackagesJson: String,
+  val sha256: String,
+)
 

@@ -1,10 +1,13 @@
 package com.example
 
 import com.example.data.source.ExternalPackImporter
+import com.example.domain.engine.IconDeduplicationEngine
 import com.example.domain.engine.apk.BinaryXmlDecoder
 import com.example.domain.engine.apk.BinaryXmlEncoder
+import com.example.domain.model.DuplicateReason
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -322,6 +325,216 @@ class ExampleUnitTest {
       assertNull(byDrawable["app_icon_2500"]?.pngBytes)
       assertEquals(64, byDrawable["app_icon_2500"]?.sha256?.length)
       assertTrue(File(vaultDir, "app_icon_2500.png").exists())
+    } finally {
+      tempRoot.deleteRecursively()
+    }
+  }
+
+  @Test
+  fun iconDeduplicationEngine_detectsExactVisualAndSameAppDuplicatesWithoutColorFalsePositives() {
+    fun buildGradientIcon(size: Int, baseR: Int, baseG: Int, baseB: Int): IntArray {
+      return IntArray(size * size) { idx ->
+        val x = idx % size
+        val y = idx / size
+        val delta = ((x + y) * 3)
+        val r = (baseR - delta).coerceIn(0, 255)
+        val g = (baseG - delta / 2).coerceIn(0, 255)
+        val b = (baseB + delta / 2).coerceIn(0, 255)
+        (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+      }
+    }
+
+    val green16 = IconDeduplicationEngine.computeVisualSignatureFromArgb(
+      argb = buildGradientIcon(16, 40, 200, 90),
+      gridW = 16,
+      gridH = 16,
+      originalWidth = 192,
+      originalHeight = 192,
+    )
+    val green24SameArtwork = IconDeduplicationEngine.computeVisualSignatureFromArgb(
+      argb = buildGradientIcon(24, 42, 202, 92),
+      gridW = 24,
+      gridH = 24,
+      originalWidth = 288,
+      originalHeight = 288,
+    )
+    val blue16DifferentApp = IconDeduplicationEngine.computeVisualSignatureFromArgb(
+      argb = buildGradientIcon(16, 30, 100, 230),
+      gridW = 16,
+      gridH = 16,
+      originalWidth = 192,
+      originalHeight = 192,
+    )
+    val orange16 = IconDeduplicationEngine.computeVisualSignatureFromArgb(
+      argb = buildGradientIcon(16, 230, 110, 30),
+      gridW = 16,
+      gridH = 16,
+      originalWidth = 192,
+      originalHeight = 192,
+    )
+
+    assertTrue(IconDeduplicationEngine.isVisuallySimilar(green16, green24SameArtwork))
+    assertFalse(IconDeduplicationEngine.isVisuallySimilar(green16, blue16DifferentApp))
+
+    val inputs = listOf(
+      // Exact SHA-256 pair
+      IconDeduplicationEngine.IconDedupInput(
+        entryId = "e_exact_1",
+        packId = "p1",
+        packName = "整合包",
+        drawableName = "wechat_hd",
+        title = "微信",
+        imagePath = "p1/wechat_hd.png",
+        sha256 = "sha_wechat_same",
+        mappedPackages = listOf("com.tencent.mm"),
+        isPreferredPack = true,
+        visualSignature = green16,
+        widthPx = 288,
+        heightPx = 288,
+      ),
+      IconDeduplicationEngine.IconDedupInput(
+        entryId = "e_exact_2",
+        packId = "p1",
+        packName = "整合包",
+        drawableName = "icon_001",
+        title = "icon_001",
+        imagePath = "p1/icon_001.png",
+        sha256 = "sha_wechat_same",
+        mappedPackages = emptyList(),
+        isPreferredPack = false,
+        visualSignature = green16,
+        widthPx = 288,
+        heightPx = 288,
+      ),
+      // Visually similar pair (different sha256 & resolution, same artwork)
+      IconDeduplicationEngine.IconDedupInput(
+        entryId = "e_vis_2",
+        packId = "p1",
+        packName = "整合包",
+        drawableName = "wechat_legacy",
+        title = "WeChat",
+        imagePath = "p1/wechat_legacy.png",
+        sha256 = "sha_wechat_192",
+        mappedPackages = emptyList(),
+        isPreferredPack = false,
+        visualSignature = green24SameArtwork,
+        widthPx = 192,
+        heightPx = 192,
+      ),
+      // Same-app multiple distinct icons (blue & orange both mapped to Alipay)
+      IconDeduplicationEngine.IconDedupInput(
+        entryId = "e_app_1",
+        packId = "p1",
+        packName = "整合包",
+        drawableName = "alipay_blue",
+        title = "支付宝",
+        imagePath = "p1/alipay_blue.png",
+        sha256 = "sha_ali_blue",
+        mappedPackages = listOf("com.eg.android.AlipayGphone"),
+        isPreferredPack = true,
+        visualSignature = blue16DifferentApp,
+        widthPx = 288,
+        heightPx = 288,
+      ),
+      IconDeduplicationEngine.IconDedupInput(
+        entryId = "e_app_2",
+        packId = "p1",
+        packName = "整合包",
+        drawableName = "alipay_alt",
+        title = "支付宝备用",
+        imagePath = "p1/alipay_alt.png",
+        sha256 = "sha_ali_orange",
+        mappedPackages = listOf("com.eg.android.AlipayGphone"),
+        isPreferredPack = false,
+        visualSignature = orange16,
+        widthPx = 192,
+        heightPx = 192,
+      ),
+    )
+
+    val groups = IconDeduplicationEngine.findDuplicateGroups(
+      inputs = inputs,
+      appLabelsByPkg = mapOf(
+        "com.tencent.mm" to "微信",
+        "com.eg.android.AlipayGphone" to "支付宝",
+      ),
+    )
+
+    val byReason = groups.groupBy { it.reason }
+    assertEquals(1, byReason[DuplicateReason.EXACT_HASH]?.size)
+    assertEquals("e_exact_1", byReason[DuplicateReason.EXACT_HASH]?.first()?.primary?.entryId)
+    assertEquals(listOf("e_exact_2"), byReason[DuplicateReason.EXACT_HASH]?.first()?.duplicates?.map { it.entryId })
+
+    assertEquals(1, byReason[DuplicateReason.VISUAL_SIMILAR]?.size)
+    assertEquals("e_exact_1", byReason[DuplicateReason.VISUAL_SIMILAR]?.first()?.primary?.entryId)
+    assertEquals(listOf("e_vis_2"), byReason[DuplicateReason.VISUAL_SIMILAR]?.first()?.duplicates?.map { it.entryId })
+
+    assertEquals(1, byReason[DuplicateReason.SAME_APP_MULTIPLE]?.size)
+    assertEquals("e_app_1", byReason[DuplicateReason.SAME_APP_MULTIPLE]?.first()?.primary?.entryId)
+    assertEquals(listOf("e_app_2"), byReason[DuplicateReason.SAME_APP_MULTIPLE]?.first()?.duplicates?.map { it.entryId })
+  }
+
+  @Test
+  fun apkPackagerEngine_streamingFileBuildProducesValidV1AndV2SignedApk() {
+    val tempRoot = Files.createTempDirectory("crafticon_apk_stream_test").toFile()
+    try {
+      val pngStub = byteArrayOf(
+        0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 'I'.code.toByte(), 'H'.code.toByte(), 'D'.code.toByte(), 'R'.code.toByte(),
+      )
+      val stagedFile1 = File(tempRoot, "wechat.png").apply { writeBytes(pngStub + byteArrayOf(1, 2, 3)) }
+      val stagedFile2 = File(tempRoot, "alipay.png").apply { writeBytes(pngStub + byteArrayOf(4, 5, 6)) }
+      val outputApk = File(tempRoot, "out.apk")
+
+      val identity = com.example.domain.engine.apk.ApkPackagerEngine.generateSelfSignedIdentity()
+      com.example.domain.engine.apk.ApkPackagerEngine.packageSignedApkToFile(
+        outputFile = outputApk,
+        packageName = "com.crafticon.streamtest",
+        appName = "Stream Test Pack",
+        versionCode = 2,
+        versionName = "1.0.2",
+        appIconPng = pngStub,
+        entries = listOf(
+          com.example.domain.engine.apk.ApkPackagerEngine.StreamingIconEntryInput(
+            componentInfo = "ComponentInfo{com.tencent.mm/.Launcher}",
+            drawableName = "wechat",
+            pngFile = stagedFile1,
+          ),
+          com.example.domain.engine.apk.ApkPackagerEngine.StreamingIconEntryInput(
+            componentInfo = "ComponentInfo{com.eg.android.AlipayGphone/.Main}",
+            drawableName = "alipay",
+            pngFile = stagedFile2,
+          ),
+        ),
+        identity = identity,
+      )
+
+      assertTrue(outputApk.exists() && outputApk.length() > 1000L)
+      val rawBytes = outputApk.readBytes()
+      val magic = "APK Sig Block 42".toByteArray(StandardCharsets.US_ASCII)
+      val hasV2Magic = (0..(rawBytes.size - magic.size)).any { offset ->
+        magic.indices.all { j -> rawBytes[offset + j] == magic[j] }
+      }
+      assertTrue("Expected APK Signature Scheme v2 magic block", hasV2Magic)
+
+      val entryNames = mutableSetOf<String>()
+      java.util.zip.ZipInputStream(outputApk.inputStream().buffered()).use { zis ->
+        while (true) {
+          val e = zis.nextEntry ?: break
+          entryNames += e.name
+          zis.closeEntry()
+        }
+      }
+      assertTrue("AndroidManifest.xml" in entryNames)
+      assertTrue("resources.arsc" in entryNames)
+      assertTrue("res/xml/appfilter.xml" in entryNames)
+      assertTrue("assets/appfilter.xml" in entryNames)
+      assertTrue("res/drawable-nodpi/ic_pack_launcher.png" in entryNames)
+      assertTrue("res/drawable-nodpi/wechat.png" in entryNames)
+      assertTrue("res/drawable-nodpi/alipay.png" in entryNames)
+      assertTrue("META-INF/MANIFEST.MF" in entryNames)
+      assertTrue("META-INF/CERT.SF" in entryNames)
+      assertTrue("META-INF/CERT.RSA" in entryNames)
     } finally {
       tempRoot.deleteRecursively()
     }

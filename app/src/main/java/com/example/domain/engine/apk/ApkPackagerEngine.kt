@@ -1,6 +1,12 @@
 package com.example.domain.engine.apk
 
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.InputStream
 import java.math.BigInteger
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -38,6 +44,12 @@ object ApkPackagerEngine {
     val pngBytes: ByteArray,
   )
 
+  data class StreamingIconEntryInput(
+    val componentInfo: String,
+    val drawableName: String,
+    val pngFile: File,
+  )
+
   data class SigningIdentity(
     val keyPair: KeyPair,
     val certDer: ByteArray,
@@ -59,6 +71,92 @@ object ApkPackagerEngine {
     entries: List<IconEntryInput>,
     identity: SigningIdentity,
   ): ByteArray {
+    val tmpApk = File.createTempFile("craft_apk_mem_", ".apk")
+    val tmpDir = File.createTempFile("craft_apk_stage_", "").apply {
+      delete()
+      mkdirs()
+    }
+    return try {
+      val streamEntries = entries.mapIndexed { idx, e ->
+        val f = File(tmpDir, "ic_$idx.png")
+        f.writeBytes(e.pngBytes)
+        StreamingIconEntryInput(e.componentInfo, e.drawableName, f)
+      }
+      packageSignedApkToFile(
+        outputFile = tmpApk,
+        packageName = packageName,
+        appName = appName,
+        versionCode = versionCode,
+        versionName = versionName,
+        appIconPng = appIconPng,
+        entries = streamEntries,
+        identity = identity,
+      )
+      tmpApk.readBytes()
+    } finally {
+      tmpApk.delete()
+      tmpDir.deleteRecursively()
+    }
+  }
+
+  private sealed class ZipPayloadSource {
+    abstract val uncompressedSize: Int
+    abstract val crc32: Int
+    abstract val sha256Digest: ByteArray
+    abstract fun openStream(): InputStream
+
+    class Memory(
+      val bytes: ByteArray,
+      val shouldCompress: Boolean,
+    ) : ZipPayloadSource() {
+      override val uncompressedSize: Int = bytes.size
+      override val crc32: Int = CRC32().apply { update(bytes) }.value.toInt()
+      override val sha256Digest: ByteArray = MessageDigest.getInstance("SHA-256").digest(bytes)
+      override fun openStream(): InputStream = bytes.inputStream()
+    }
+
+    class DiskFile(val file: File) : ZipPayloadSource() {
+      override val uncompressedSize: Int
+      override val crc32: Int
+      override val sha256Digest: ByteArray
+
+      init {
+        val crc = CRC32()
+        val md = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(16 * 1024)
+        var size = 0L
+        BufferedInputStream(FileInputStream(file), 16 * 1024).use { input ->
+          while (true) {
+            val read = input.read(buf)
+            if (read <= 0) break
+            crc.update(buf, 0, read)
+            md.update(buf, 0, read)
+            size += read
+          }
+        }
+        uncompressedSize = size.toInt()
+        crc32 = crc.value.toInt()
+        sha256Digest = md.digest()
+      }
+
+      override fun openStream(): InputStream = BufferedInputStream(FileInputStream(file), 16 * 1024)
+    }
+  }
+
+  /**
+   * Streams a complete Android 14-compatible signed APK directly to [outputFile]
+   * without holding the full ZIP or all icon PNGs in heap memory.
+   */
+  fun packageSignedApkToFile(
+    outputFile: File,
+    packageName: String,
+    appName: String,
+    versionCode: Int,
+    versionName: String,
+    appIconPng: ByteArray,
+    entries: List<StreamingIconEntryInput>,
+    identity: SigningIdentity,
+  ) {
     val launcherDrawablePair = "ic_pack_launcher" to "res/drawable-nodpi/ic_pack_launcher.png"
     val iconResPairs = entries.map { it.drawableName to "res/drawable-nodpi/${it.drawableName}.png" }
     val allDrawablePairs = listOf(launcherDrawablePair) + iconResPairs
@@ -86,7 +184,6 @@ object ApkPackagerEngine {
       entries.map { it.drawableName },
     )
 
-    // Also include plain XML in assets/ for launchers that inspect assets/appfilter.xml
     val appFilterText = buildString {
       append("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n")
       for (e in entries) {
@@ -95,81 +192,100 @@ object ApkPackagerEngine {
       append("</resources>\n")
     }.toByteArray(StandardCharsets.UTF_8)
 
-    val rawContentEntries = linkedMapOf<String, Pair<ByteArray, Boolean>>(
-      "AndroidManifest.xml" to (manifestBytes to true),
-      "resources.arsc" to (arsc.arscBytes to false), // MUST be STORED & 4-byte aligned
-      "res/xml/appfilter.xml" to (appFilterBinary to true),
-      "res/xml/drawable.xml" to (drawableBinary to true),
-      "assets/appfilter.xml" to (appFilterText to true),
-      launcherDrawablePair.second to (appIconPng to false),
+    val rawContentEntries = linkedMapOf<String, ZipPayloadSource>(
+      "AndroidManifest.xml" to ZipPayloadSource.Memory(manifestBytes, shouldCompress = true),
+      "resources.arsc" to ZipPayloadSource.Memory(arsc.arscBytes, shouldCompress = false),
+      "res/xml/appfilter.xml" to ZipPayloadSource.Memory(appFilterBinary, shouldCompress = true),
+      "res/xml/drawable.xml" to ZipPayloadSource.Memory(drawableBinary, shouldCompress = true),
+      "assets/appfilter.xml" to ZipPayloadSource.Memory(appFilterText, shouldCompress = true),
+      launcherDrawablePair.second to ZipPayloadSource.Memory(appIconPng, shouldCompress = false),
     )
     for (entry in entries) {
-      rawContentEntries["res/drawable-nodpi/${entry.drawableName}.png"] = (entry.pngBytes to false)
+      rawContentEntries["res/drawable-nodpi/${entry.drawableName}.png"] = ZipPayloadSource.DiskFile(entry.pngFile)
     }
 
-    // Build JAR v1 signatures over all raw content entries
-    val (manifestMf, certSf, certRsa) = buildJarV1Signatures(rawContentEntries, identity)
-    val allEntries = linkedMapOf<String, Pair<ByteArray, Boolean>>()
+    val (manifestMf, certSf, certRsa) = buildJarV1SignaturesFromDigests(rawContentEntries, identity)
+    val allEntries = linkedMapOf<String, ZipPayloadSource>()
     allEntries.putAll(rawContentEntries)
-    allEntries["META-INF/MANIFEST.MF"] = (manifestMf to true)
-    allEntries["META-INF/CERT.SF"] = (certSf to true)
-    allEntries["META-INF/CERT.RSA"] = (certRsa to true)
+    allEntries["META-INF/MANIFEST.MF"] = ZipPayloadSource.Memory(manifestMf, shouldCompress = true)
+    allEntries["META-INF/CERT.SF"] = ZipPayloadSource.Memory(certSf, shouldCompress = true)
+    allEntries["META-INF/CERT.RSA"] = ZipPayloadSource.Memory(certRsa, shouldCompress = true)
 
-    // Write ZIP section 1 (local file headers + data, 4-byte aligned for STORED entries)
-    val section1Out = ByteArrayOutputStream()
     val cdRecords = mutableListOf<CentralDirRecord>()
+    var section1Size = 0L
+    val ioBuf = ByteArray(16 * 1024)
 
-    for ((name, dataPair) in allEntries) {
-      val (rawBytes, shouldCompress) = dataPair
-      val crc = CRC32().apply { update(rawBytes) }.value
-      val nameBytes = name.toByteArray(StandardCharsets.UTF_8)
-      val localHeaderOffset = section1Out.size()
+    outputFile.parentFile?.mkdirs()
+    BufferedOutputStream(FileOutputStream(outputFile), 64 * 1024).use { fileOut ->
+      for ((name, source) in allEntries) {
+        val nameBytes = name.toByteArray(StandardCharsets.UTF_8)
+        val localHeaderOffset = section1Size.toInt()
 
-      val compressedBytes = if (shouldCompress) deflateRaw(rawBytes) else rawBytes
-      val method = if (shouldCompress && compressedBytes.size < rawBytes.size) 8 else 0
-      val payload = if (method == 8) compressedBytes else rawBytes
+        var compressedPayload: ByteArray? = null
+        var method = 0
+        if (source is ZipPayloadSource.Memory && source.shouldCompress) {
+          val deflated = deflateRaw(source.bytes)
+          if (deflated.size < source.bytes.size) {
+            method = 8
+            compressedPayload = deflated
+          }
+        }
+        val payloadSize = compressedPayload?.size ?: source.uncompressedSize
 
-      // For STORED entries (especially resources.arsc), pad extra field so data starts on 4-byte boundary
-      val extraLen = if (method == 0) {
-        val unalignedDataOffset = localHeaderOffset + 30 + nameBytes.size
-        val mod = unalignedDataOffset % 4
-        if (mod == 0) 0 else 4 - mod
-      } else {
-        0
+        // For STORED entries (especially resources.arsc), pad extra field so data starts on 4-byte boundary
+        val extraLen = if (method == 0) {
+          val unalignedDataOffset = localHeaderOffset + 30 + nameBytes.size
+          val mod = unalignedDataOffset % 4
+          if (mod == 0) 0 else 4 - mod
+        } else {
+          0
+        }
+
+        val lfh = ByteBuffer.allocate(30 + nameBytes.size + extraLen).order(ByteOrder.LITTLE_ENDIAN).apply {
+          putInt(0x04034b50)
+          putShort(20)
+          putShort(0x0800.toShort())
+          putShort(method.toShort())
+          putShort(0)
+          putShort(0x5421)
+          putInt(source.crc32)
+          putInt(payloadSize)
+          putInt(source.uncompressedSize)
+          putShort(nameBytes.size.toShort())
+          putShort(extraLen.toShort())
+          put(nameBytes)
+          if (extraLen > 0) put(ByteArray(extraLen))
+        }.array()
+
+        fileOut.write(lfh)
+        section1Size += lfh.size
+
+        if (compressedPayload != null) {
+          fileOut.write(compressedPayload)
+          section1Size += compressedPayload.size
+        } else {
+          source.openStream().use { input ->
+            while (true) {
+              val read = input.read(ioBuf)
+              if (read <= 0) break
+              fileOut.write(ioBuf, 0, read)
+              section1Size += read
+            }
+          }
+        }
+
+        cdRecords += CentralDirRecord(
+          nameBytes = nameBytes,
+          method = method,
+          crc = source.crc32,
+          compressedSize = payloadSize,
+          uncompressedSize = source.uncompressedSize,
+          localHeaderOffset = localHeaderOffset,
+        )
       }
-
-      val lfh = ByteBuffer.allocate(30 + nameBytes.size + extraLen).order(ByteOrder.LITTLE_ENDIAN).apply {
-        putInt(0x04034b50) // Local file header signature
-        putShort(20) // version needed
-        putShort(0x0800.toShort()) // UTF-8 flag
-        putShort(method.toShort())
-        putShort(0) // mod time
-        putShort(0x5421) // mod date
-        putInt(crc.toInt())
-        putInt(payload.size)
-        putInt(rawBytes.size)
-        putShort(nameBytes.size.toShort())
-        putShort(extraLen.toShort())
-        put(nameBytes)
-        if (extraLen > 0) put(ByteArray(extraLen))
-      }.array()
-
-      section1Out.write(lfh)
-      section1Out.write(payload)
-
-      cdRecords += CentralDirRecord(
-        nameBytes = nameBytes,
-        method = method,
-        crc = crc.toInt(),
-        compressedSize = payload.size,
-        uncompressedSize = rawBytes.size,
-        localHeaderOffset = localHeaderOffset,
-      )
+      fileOut.flush()
     }
 
-    val section1Bytes = section1Out.toByteArray()
-
-    // Write Section 3 (Central Directory)
     val cdOut = ByteArrayOutputStream()
     for (rec in cdRecords) {
       val cdfh = ByteBuffer.allocate(46 + rec.nameBytes.size).order(ByteOrder.LITTLE_ENDIAN).apply {
@@ -196,33 +312,54 @@ object ApkPackagerEngine {
     }
     val cdBytes = cdOut.toByteArray()
 
-    // Section 4 (EOCD with centralDirOffset pointing to start of APK Signing Block = section1Bytes.size)
-    // Per APK Signature Scheme v2 specification, digest is computed with EOCD's CD offset set to CD's real offset,
-    // OR wait: the v2 spec replaces CD offset in EOCD with the offset of the APK Signing Block BEFORE computing Section 4 digest!
     val eocdForDigest = buildEocd(
       entryCount = cdRecords.size,
       cdSize = cdBytes.size,
-      cdOffset = section1Bytes.size,
+      cdOffset = section1Size.toInt(),
     )
 
-    val v2ContentDigest = computeApkV2Digest(section1Bytes, cdBytes, eocdForDigest)
+    val v2ContentDigest = computeApkV2DigestFromFile(outputFile, section1Size, cdBytes, eocdForDigest)
     val apkSigBlock = buildApkV2SigningBlock(v2ContentDigest, identity)
 
-    val finalCdOffset = section1Bytes.size + apkSigBlock.size
+    val finalCdOffset = section1Size.toInt() + apkSigBlock.size
     val finalEocd = buildEocd(
       entryCount = cdRecords.size,
       cdSize = cdBytes.size,
       cdOffset = finalCdOffset,
     )
 
-    return ByteArrayOutputStream(
-      section1Bytes.size + apkSigBlock.size + cdBytes.size + finalEocd.size,
-    ).apply {
-      write(section1Bytes)
-      write(apkSigBlock)
-      write(cdBytes)
-      write(finalEocd)
-    }.toByteArray()
+    BufferedOutputStream(FileOutputStream(outputFile, true), 64 * 1024).use { appendOut ->
+      appendOut.write(apkSigBlock)
+      appendOut.write(cdBytes)
+      appendOut.write(finalEocd)
+      appendOut.flush()
+    }
+  }
+
+  private fun buildJarV1SignaturesFromDigests(
+    entries: Map<String, ZipPayloadSource>,
+    identity: SigningIdentity,
+  ): Triple<ByteArray, ByteArray, ByteArray> {
+    val sha256 = MessageDigest.getInstance("SHA-256")
+    val b64 = Base64.getEncoder()
+
+    val mfSb = StringBuilder("Manifest-Version: 1.0\r\nCreated-By: CraftIcon Studio\r\n\r\n")
+    val sfEntriesSb = StringBuilder()
+
+    for ((name, source) in entries) {
+      val entryDigest = b64.encodeToString(source.sha256Digest)
+      val section = "Name: $name\r\nSHA-256-Digest: $entryDigest\r\n\r\n"
+      mfSb.append(section)
+      val sectionDigest = b64.encodeToString(sha256.digest(section.toByteArray(StandardCharsets.UTF_8)))
+      sfEntriesSb.append("Name: $name\r\nSHA-256-Digest: $sectionDigest\r\n\r\n")
+    }
+
+    val mfBytes = mfSb.toString().toByteArray(StandardCharsets.UTF_8)
+    val mfDigest = b64.encodeToString(sha256.digest(mfBytes))
+    val sfHeader = "Signature-Version: 1.0\r\nCreated-By: CraftIcon Studio\r\nSHA-256-Digest-Manifest: $mfDigest\r\n\r\n"
+    val sfBytes = (sfHeader + sfEntriesSb.toString()).toByteArray(StandardCharsets.UTF_8)
+    val pkcs7Bytes = buildPkcs7SignedData(sfBytes, identity)
+    return Triple(mfBytes, sfBytes, pkcs7Bytes)
   }
 
   private fun buildEocd(entryCount: Int, cdSize: Int, cdOffset: Int): ByteArray {
@@ -238,23 +375,48 @@ object ApkPackagerEngine {
     }.array()
   }
 
-  private fun computeApkV2Digest(
-    section1: ByteArray,
+  private fun computeApkV2DigestFromFile(
+    section1File: File,
+    section1Size: Long,
     section3: ByteArray,
     section4: ByteArray,
   ): ByteArray {
     val chunkHashes = mutableListOf<ByteArray>()
-    for (section in listOf(section1, section3, section4)) {
+    val chunkSize = 1024 * 1024
+    val buf = ByteArray(chunkSize)
+
+    if (section1Size == 0L) {
+      chunkHashes += digestChunk(buf, 0, 0)
+    } else {
+      BufferedInputStream(FileInputStream(section1File), 64 * 1024).use { input ->
+        var remaining = section1Size
+        while (remaining > 0L) {
+          val toRead = minOf(chunkSize.toLong(), remaining).toInt()
+          var filled = 0
+          while (filled < toRead) {
+            val read = input.read(buf, filled, toRead - filled)
+            if (read <= 0) break
+            filled += read
+          }
+          if (filled <= 0) break
+          chunkHashes += digestChunk(buf, 0, filled)
+          remaining -= filled
+        }
+      }
+    }
+
+    for (section in listOf(section3, section4)) {
       var offset = 0
       if (section.isEmpty()) {
         chunkHashes += digestChunk(section, 0, 0)
       }
       while (offset < section.size) {
-        val len = minOf(1024 * 1024, section.size - offset)
+        val len = minOf(chunkSize, section.size - offset)
         chunkHashes += digestChunk(section, offset, len)
         offset += len
       }
     }
+
     val topDigest = MessageDigest.getInstance("SHA-256")
     topDigest.update(0x5a)
     topDigest.update(int32Le(chunkHashes.size))
@@ -340,32 +502,6 @@ object ApkPackagerEngine {
       putLong(APK_SIG_BLOCK_MAGIC_LO)
       putLong(APK_SIG_BLOCK_MAGIC_HI)
     }.array()
-  }
-
-  private fun buildJarV1Signatures(
-    entries: Map<String, Pair<ByteArray, Boolean>>,
-    identity: SigningIdentity,
-  ): Triple<ByteArray, ByteArray, ByteArray> {
-    val sha256 = MessageDigest.getInstance("SHA-256")
-    val b64 = Base64.getEncoder()
-
-    val mfSb = StringBuilder("Manifest-Version: 1.0\r\nCreated-By: CraftIcon Studio\r\n\r\n")
-    val sfEntriesSb = StringBuilder()
-
-    for ((name, pair) in entries) {
-      val entryDigest = b64.encodeToString(sha256.digest(pair.first))
-      val section = "Name: $name\r\nSHA-256-Digest: $entryDigest\r\n\r\n"
-      mfSb.append(section)
-      val sectionDigest = b64.encodeToString(sha256.digest(section.toByteArray(StandardCharsets.UTF_8)))
-      sfEntriesSb.append("Name: $name\r\nSHA-256-Digest: $sectionDigest\r\n\r\n")
-    }
-
-    val mfBytes = mfSb.toString().toByteArray(StandardCharsets.UTF_8)
-    val mfDigest = b64.encodeToString(sha256.digest(mfBytes))
-    val sfHeader = "Signature-Version: 1.0\r\nCreated-By: CraftIcon Studio\r\nSHA-256-Digest-Manifest: $mfDigest\r\n\r\n"
-    val sfBytes = (sfHeader + sfEntriesSb.toString()).toByteArray(StandardCharsets.UTF_8)
-    val pkcs7Bytes = buildPkcs7SignedData(sfBytes, identity)
-    return Triple(mfBytes, sfBytes, pkcs7Bytes)
   }
 
   private fun buildSelfSignedX509Certificate(kp: KeyPair): ByteArray {
