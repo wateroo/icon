@@ -56,4 +56,35 @@ interface CraftDao {
 
   @Insert(onConflict = OnConflictStrategy.REPLACE)
   suspend fun upsertBuildSnapshot(snapshot: BuildSnapshotEntity)
+
+  @Query("SELECT * FROM managed_packs ORDER BY updatedAtMillis DESC")
+  fun observeManagedPacks(): Flow<List<ManagedPackEntity>>
+
+  @Query("SELECT * FROM managed_packs")
+  suspend fun getAllManagedPacks(): List<ManagedPackEntity>
+
+  @Query("SELECT * FROM managed_packs WHERE packId = :packId LIMIT 1")
+  suspend fun getManagedPack(packId: String): ManagedPackEntity?
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsertManagedPack(pack: ManagedPackEntity)
+
+  @Query("DELETE FROM managed_packs WHERE packId = :packId")
+  suspend fun deleteManagedPack(packId: String)
+
+  @Query("SELECT * FROM managed_pack_icons WHERE packId = :packId ORDER BY title ASC")
+  fun observeIconsForPack(packId: String): Flow<List<ManagedPackIconEntity>>
+
+  @Query("SELECT * FROM managed_pack_icons WHERE packId = :packId")
+  suspend fun getIconsForPack(packId: String): List<ManagedPackIconEntity>
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsertManagedIcons(icons: List<ManagedPackIconEntity>)
+
+  @Query("DELETE FROM managed_pack_icons WHERE packId = :packId")
+  suspend fun deleteIconsForPack(packId: String)
+
+  @Query("DELETE FROM managed_pack_icons WHERE entryId = :entryId")
+  suspend fun deleteIconEntry(entryId: String)
 }
+

@@ -47,3 +47,30 @@ data class BuildSnapshotEntity(
   val exportedApkFileName: String,
   val builtSignaturesJson: String,
 )
+
+@Entity(tableName = "managed_packs")
+data class ManagedPackEntity(
+  @PrimaryKey val packId: String,
+  val name: String,
+  val packageName: String,
+  val sourceType: String,
+  val iconCount: Int,
+  val isEnabled: Boolean,
+  val isPreferred: Boolean,
+  val createdAtMillis: Long,
+  val updatedAtMillis: Long,
+)
+
+@Entity(tableName = "managed_pack_icons")
+data class ManagedPackIconEntity(
+  @PrimaryKey val entryId: String,
+  val packId: String,
+  val drawableName: String,
+  val title: String,
+  val category: String,
+  val mappedPackagesJson: String,
+  val imagePath: String?,
+  val sha256: String,
+  val isVector: Boolean,
+)
+

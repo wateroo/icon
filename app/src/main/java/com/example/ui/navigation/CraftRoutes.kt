@@ -6,6 +6,9 @@ import kotlinx.serialization.Serializable
 data object AppsRoute
 
 @Serializable
+data object IconPackRoute
+
+@Serializable
 data object StudioRoute
 
 @Serializable
@@ -16,3 +19,4 @@ data class AppDetailRoute(val packageName: String)
 
 @Serializable
 data class WorkbenchRoute(val packageName: String)
+

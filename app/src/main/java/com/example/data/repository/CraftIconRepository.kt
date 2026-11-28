@@ -14,15 +14,20 @@ import com.example.data.cache.IconThumbnailCache
 import com.example.data.local.db.AppDatabase
 import com.example.data.local.db.AppMappingEntity
 import com.example.data.local.db.BuildSnapshotEntity
+import com.example.data.local.db.ManagedPackEntity
+import com.example.data.local.db.ManagedPackIconEntity
 import com.example.data.local.db.ProjectEntity
 import com.example.data.local.db.VectorAssetEntity
 import com.example.data.local.prefs.SettingsDataStore
 import com.example.data.local.prefs.StudioPreferences
+import com.example.data.source.ExternalPackImporter
+import com.example.data.source.ImportedPackResult
 import com.example.data.source.InstalledLauncherApp
 import com.example.data.source.PackAppFilterEntry
 import com.example.data.source.PackageScannerRepository
 import com.example.domain.engine.BuiltinCraftGlyphs
 import com.example.domain.engine.CraftRenderEngine
+import com.example.domain.engine.CustomAssetMakerEngine
 import com.example.domain.engine.PinyinSearchUtil
 import com.example.domain.engine.VectorParser
 import com.example.domain.engine.apk.ApkPackagerEngine
@@ -38,8 +43,10 @@ import com.example.domain.model.IconPackProject
 import com.example.domain.model.IconSourceType
 import com.example.domain.model.IconStyleCandidate
 import com.example.domain.model.InstalledIconPackInfo
+import com.example.domain.model.ManagedIconPackSummary
 import com.example.domain.model.PackBuildSnapshot
 import com.example.domain.model.ParsedVectorGraphic
+import com.example.domain.model.VectorPathElement
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
@@ -1055,4 +1062,161 @@ class CraftIconRepository(
       effectiveRecipe = effective,
     )
   }
+
+  val managedPacksFlow: Flow<List<ManagedIconPackSummary>> = combine(
+    dao.observeManagedPacks(),
+    dao.observeAppMappings(),
+  ) { packs, mappings ->
+    val installedPkgs = mappings.map { it.packageName }.toSet()
+    packs.map { p ->
+      val icons = dao.getIconsForPack(p.packId)
+      val matchedSet = mutableSetOf<String>()
+      var dupCount = 0
+      val seenHashes = mutableSetOf<String>()
+      for (icon in icons) {
+        if (!seenHashes.add(icon.sha256)) {
+          dupCount++
+        }
+        val pkgs = runCatching { json.decodeFromString<List<String>>(icon.mappedPackagesJson) }.getOrDefault(emptyList())
+        for (pkg in pkgs) {
+          if (installedPkgs.contains(pkg)) {
+            matchedSet.add(pkg)
+          }
+        }
+      }
+      val matchedCount = matchedSet.size
+      val ratio = if (p.iconCount > 0) (matchedCount.toFloat() / p.iconCount.toFloat()).coerceIn(0f, 1f) else 0f
+      val redundant = (p.iconCount - matchedCount).coerceAtLeast(0)
+
+      ManagedIconPackSummary(
+        packId = p.packId,
+        name = p.name,
+        packageName = p.packageName,
+        sourceType = p.sourceType,
+        iconCount = p.iconCount,
+        matchedAppCount = matchedCount,
+        matchRatio = ratio,
+        redundantCount = redundant,
+        duplicateCount = dupCount,
+        isEnabled = p.isEnabled,
+        isPreferred = p.isPreferred,
+        updatedAtMillis = p.updatedAtMillis,
+      )
+    }
+  }.flowOn(Dispatchers.Default)
+
+  suspend fun importExternalPack(uri: Uri): Result<ImportedPackResult> = withContext(Dispatchers.IO) {
+    runCatching {
+      val res = ExternalPackImporter.importPackFromUri(context, uri).getOrThrow()
+      val now = System.currentTimeMillis()
+      dao.upsertManagedPack(
+        ManagedPackEntity(
+          packId = res.packId,
+          name = res.name,
+          packageName = res.packageName,
+          sourceType = "IMPORTED_APK",
+          iconCount = res.iconCount,
+          isEnabled = true,
+          isPreferred = false,
+          createdAtMillis = now,
+          updatedAtMillis = now,
+        ),
+      )
+      val iconEntities = res.entries.map { e ->
+        ManagedPackIconEntity(
+          entryId = e.entryId,
+          packId = res.packId,
+          drawableName = e.drawableName,
+          title = e.title,
+          category = res.name,
+          mappedPackagesJson = json.encodeToString(e.mappedPackages),
+          imagePath = "managed_packs/${res.packId}/${e.drawableName}.png",
+          sha256 = e.sha256,
+          isVector = false,
+        )
+      }
+      dao.upsertManagedIcons(iconEntities)
+      res
+    }
+  }
+
+  suspend fun togglePackEnabled(packId: String, enabled: Boolean) = withContext(Dispatchers.IO) {
+    val pack = dao.getManagedPack(packId) ?: return@withContext
+    dao.upsertManagedPack(pack.copy(isEnabled = enabled, updatedAtMillis = System.currentTimeMillis()))
+  }
+
+  suspend fun setPackPreferred(packId: String) = withContext(Dispatchers.IO) {
+    val all = dao.getAllManagedPacks()
+    for (p in all) {
+      dao.upsertManagedPack(p.copy(isPreferred = (p.packId == packId), updatedAtMillis = System.currentTimeMillis()))
+    }
+  }
+
+  suspend fun deleteManagedPack(packId: String) = withContext(Dispatchers.IO) {
+    dao.deleteIconsForPack(packId)
+    dao.deleteManagedPack(packId)
+  }
+
+  suspend fun pruneRedundantIconsInPack(packId: String): Int = withContext(Dispatchers.IO) {
+    val icons = dao.getIconsForPack(packId)
+    val mappings = dao.getAllAppMappingsSnapshot()
+    val installedPkgs = mappings.map { it.packageName }.toSet()
+    val toDelete = mutableListOf<String>()
+
+    for (icon in icons) {
+      val pkgs = runCatching { json.decodeFromString<List<String>>(icon.mappedPackagesJson) }.getOrDefault(emptyList())
+      val hasMatch = pkgs.any { installedPkgs.contains(it) }
+      if (!hasMatch && pkgs.isNotEmpty()) {
+        toDelete += icon.entryId
+      }
+    }
+    for (id in toDelete) {
+      dao.deleteIconEntry(id)
+    }
+    val pack = dao.getManagedPack(packId)
+    if (pack != null) {
+      val remaining = dao.getIconsForPack(packId).size
+      dao.upsertManagedPack(pack.copy(iconCount = remaining, updatedAtMillis = System.currentTimeMillis()))
+    }
+    toDelete.size
+  }
+
+  suspend fun createCustomTextBadge(
+    text: String,
+    bgColorArgb: Long,
+    bindPackage: String?,
+  ): Result<String> = withContext(Dispatchers.IO) {
+    runCatching {
+      val pngBytes = CustomAssetMakerEngine.generateTextBadgePng(text, bgColorArgb)
+      val sha = CustomAssetMakerEngine.sha256Bytes(pngBytes)
+      val assetId = "custom_badge_${sha.take(12)}"
+      val vaultDir = File(context.filesDir, "custom_rasters").apply { mkdirs() }
+      val file = File(vaultDir, "$assetId.png")
+      file.writeBytes(pngBytes)
+
+      val parsedVec = ParsedVectorGraphic(
+        viewportWidth = 24f,
+        viewportHeight = 24f,
+        paths = listOf(VectorPathElement(pathData = "M2,2H22V22H2Z", fillColorArgb = bgColorArgb)),
+        sha256 = sha,
+      )
+      val entity = VectorAssetEntity(
+        id = assetId,
+        name = "字标·$text",
+        category = "自制徽章",
+        pinyinKey = PinyinSearchUtil.buildSearchKey("字标 $text", assetId),
+        sourceTypeName = IconSourceType.VECTOR_CUSTOM.name,
+        parsedVectorJson = json.encodeToString(parsedVec),
+        sha256 = sha,
+        createdAtMillis = System.currentTimeMillis(),
+      )
+      dao.upsertVectorAsset(entity)
+
+      if (!bindPackage.isNullOrBlank()) {
+        attachVectorToApp(bindPackage, assetId, "字标·$text", IconSourceType.VECTOR_CUSTOM)
+      }
+      assetId
+    }
+  }
 }
+

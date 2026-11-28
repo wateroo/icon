@@ -18,9 +18,11 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Apps
 import androidx.compose.material.icons.outlined.AutoFixHigh
+import androidx.compose.material.icons.outlined.FolderZip
 import androidx.compose.material.icons.outlined.Inventory2
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.AutoFixHigh
+import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.Inventory2
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -51,11 +53,13 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
 import com.example.ui.navigation.AppDetailRoute
 import com.example.ui.navigation.AppsRoute
+import com.example.ui.navigation.IconPackRoute
 import com.example.ui.navigation.MyPackRoute
 import com.example.ui.navigation.StudioRoute
 import com.example.ui.navigation.WorkbenchRoute
 import com.example.ui.screens.AppIconDetailScreen
 import com.example.ui.screens.AppsAndLibraryScreen
+import com.example.ui.screens.IconPackManagerScreen
 import com.example.ui.screens.MyPackExportScreen
 import com.example.ui.screens.StudioRulesScreen
 import com.example.ui.screens.WorkbenchScreen
@@ -63,6 +67,7 @@ import com.example.ui.theme.CraftIconTheme
 import com.example.ui.theme.LocalCraftPalette
 import com.example.ui.viewmodel.AppDetailViewModel
 import com.example.ui.viewmodel.AppsAndVaultViewModel
+import com.example.ui.viewmodel.IconPackManagerViewModel
 import com.example.ui.viewmodel.MyPackExportViewModel
 import com.example.ui.viewmodel.StudioViewModel
 import com.example.ui.viewmodel.WorkbenchViewModel
@@ -125,6 +130,9 @@ private fun CraftStudioRoot(container: AppContainer) {
   val appsViewModel: AppsAndVaultViewModel = viewModel(
     factory = AppsAndVaultViewModel.Factory(container.repository),
   )
+  val iconPackViewModel: IconPackManagerViewModel = viewModel(
+    factory = IconPackManagerViewModel.Factory(container.repository),
+  )
   val studioViewModel: StudioViewModel = viewModel(
     factory = StudioViewModel.Factory(container.repository),
   )
@@ -136,6 +144,9 @@ private fun CraftStudioRoot(container: AppContainer) {
     launch { appsViewModel.events.collect { snackbarHostState.showSnackbar(it) } }
   }
   LaunchedEffect(Unit) {
+    launch { iconPackViewModel.events.collect { snackbarHostState.showSnackbar(it) } }
+  }
+  LaunchedEffect(Unit) {
     launch { studioViewModel.events.collect { snackbarHostState.showSnackbar(it) } }
   }
   LaunchedEffect(Unit) {
@@ -143,6 +154,7 @@ private fun CraftStudioRoot(container: AppContainer) {
   }
 
   val isTopTab = destination?.hasRoute<AppsRoute>() == true ||
+    destination?.hasRoute<IconPackRoute>() == true ||
     destination?.hasRoute<StudioRoute>() == true ||
     destination?.hasRoute<MyPackRoute>() == true ||
     destination == null
@@ -163,8 +175,10 @@ private fun CraftStudioRoot(container: AppContainer) {
             windowInsets = WindowInsets.navigationBars,
           ) {
             val appsSelected = destination?.hasRoute<AppsRoute>() != false &&
+              destination?.hasRoute<IconPackRoute>() != true &&
               destination?.hasRoute<StudioRoute>() != true &&
               destination?.hasRoute<MyPackRoute>() != true
+            val iconPackSelected = destination?.hasRoute<IconPackRoute>() == true
             val studioSelected = destination?.hasRoute<StudioRoute>() == true
             val myPackSelected = destination?.hasRoute<MyPackRoute>() == true
 
@@ -192,6 +206,32 @@ private fun CraftStudioRoot(container: AppContainer) {
                 unselectedTextColor = palette.textTertiary,
               ),
               modifier = Modifier.testTag("nav_apps"),
+            )
+
+            NavigationBarItem(
+              selected = iconPackSelected,
+              onClick = {
+                navController.navigate(IconPackRoute) {
+                  popUpTo(navController.graph.findStartDestination().id) { saveState = true }
+                  launchSingleTop = true
+                  restoreState = true
+                }
+              },
+              icon = {
+                Icon(
+                  imageVector = if (iconPackSelected) Icons.Rounded.FolderZip else Icons.Outlined.FolderZip,
+                  contentDescription = "图标包",
+                )
+              },
+              label = { Text("图标包") },
+              colors = NavigationBarItemDefaults.colors(
+                selectedIconColor = palette.accent,
+                selectedTextColor = palette.accent,
+                indicatorColor = Color.Transparent,
+                unselectedIconColor = palette.textTertiary,
+                unselectedTextColor = palette.textTertiary,
+              ),
+              modifier = Modifier.testTag("nav_icon_pack"),
             )
 
             NavigationBarItem(
@@ -270,6 +310,16 @@ private fun CraftStudioRoot(container: AppContainer) {
           )
         }
 
+        composable<IconPackRoute> {
+          val state by iconPackViewModel.uiState.collectAsStateWithLifecycle()
+          IconPackManagerScreen(
+            uiState = state,
+            viewModel = iconPackViewModel,
+            repository = container.repository,
+            modifier = Modifier.windowInsetsPadding(WindowInsets.statusBars),
+          )
+        }
+
         composable<StudioRoute> {
           val state by studioViewModel.uiState.collectAsStateWithLifecycle()
           StudioRulesScreen(
@@ -324,3 +374,4 @@ private fun CraftStudioRoot(container: AppContainer) {
     }
   }
 }
+

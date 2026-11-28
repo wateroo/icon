@@ -138,3 +138,21 @@ data class ApkBuildProgress(
   val fraction: Float
     get() = if (totalCount <= 0) 0f else (processedCount.toFloat() / totalCount.toFloat()).coerceIn(0f, 1f)
 }
+
+@Immutable
+data class ManagedIconPackSummary(
+  val packId: String,
+  val name: String,
+  val packageName: String,
+  val sourceType: String,
+  val iconCount: Int,
+  val matchedAppCount: Int,
+  val matchRatio: Float,
+  val redundantCount: Int,
+  val duplicateCount: Int,
+  val isEnabled: Boolean,
+  val isPreferred: Boolean,
+  val updatedAtMillis: Long,
+)
+
+
