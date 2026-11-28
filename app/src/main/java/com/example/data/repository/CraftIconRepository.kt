@@ -215,8 +215,7 @@ class CraftIconRepository(
     for (pack in enabledManagedPacks) {
       val icons = dao.getIconsForPack(pack.packId)
       for (icon in icons) {
-        val mappedPkgs = runCatching { json.decodeFromString<List<String>>(icon.mappedPackagesJson) }
-          .getOrDefault(emptyList())
+        val mappedPkgs = parseMappedPackagesFast(icon.mappedPackagesJson)
         if (mappedPkgs.isNotEmpty()) {
           for (pkg in mappedPkgs) {
             importedMatchesByPackage.getOrPut(pkg) { mutableListOf() }
@@ -727,8 +726,7 @@ class CraftIconRepository(
     for (pack in managedPacks) {
       val icons = dao.getIconsForPack(pack.packId)
       for (icon in icons) {
-        val mapped = runCatching { json.decodeFromString<List<String>>(icon.mappedPackagesJson) }
-          .getOrDefault(emptyList())
+        val mapped = parseMappedPackagesFast(icon.mappedPackagesJson)
         val matchedLabels = mapped.mapNotNull { appLabelsByPkg[it] }.joinToString(" ")
         val searchLabel = listOf(icon.title, pack.name, matchedLabels).filter { it.isNotBlank() }.joinToString(" ")
         val searchPkg = (listOf(icon.drawableName) + mapped).joinToString(" ")
@@ -1323,7 +1321,7 @@ class CraftIconRepository(
         if (icon.sha256.isNotEmpty() && !seenHashes.add(icon.sha256)) {
           dupCount++
         }
-        val pkgs = runCatching { json.decodeFromString<List<String>>(icon.mappedPackagesJson) }.getOrDefault(emptyList())
+        val pkgs = parseMappedPackagesFast(icon.mappedPackagesJson)
         if (pkgs.isNotEmpty()) {
           for (pkg in pkgs) {
             if (installedAppPkgs.contains(pkg)) {
@@ -1594,8 +1592,7 @@ class CraftIconRepository(
 
       for ((_, icons) in allSrcIcons) {
         for (icon in icons) {
-          val pkgs = runCatching { json.decodeFromString<List<String>>(icon.mappedPackagesJson) }
-            .getOrDefault(emptyList())
+          val pkgs = parseMappedPackagesFast(icon.mappedPackagesJson)
           val resolvedPkgs = pkgs.toMutableSet()
 
           if (resolvedPkgs.isEmpty()) {
@@ -1643,8 +1640,7 @@ class CraftIconRepository(
 
       for ((_, icons) in allSrcIcons) {
         for (icon in icons) {
-          val directMapped = runCatching { json.decodeFromString<List<String>>(icon.mappedPackagesJson) }
-            .getOrDefault(emptyList()).toMutableSet()
+          val directMapped = parseMappedPackagesFast(icon.mappedPackagesJson).toMutableSet()
 
           // Inherit package mappings from identical icons (SHA-256) or same drawable name in other packs
           if (icon.sha256.isNotEmpty()) {
@@ -1656,8 +1652,7 @@ class CraftIconRepository(
           // If deduplicating by SHA-256 and this exact image was already added by a higher-priority pack:
           if (deduplicateByHash && icon.sha256.isNotEmpty() && seenHashes.containsKey(icon.sha256)) {
             val existing = seenHashes[icon.sha256]!!
-            val existingPkgs = runCatching { json.decodeFromString<List<String>>(existing.mappedPackagesJson) }
-              .getOrDefault(emptyList()).toMutableSet()
+            val existingPkgs = parseMappedPackagesFast(existing.mappedPackagesJson).toMutableSet()
             val newPkgs = directMapped.filter { seenPackages.add(it) }
             if (newPkgs.isNotEmpty()) {
               existingPkgs.addAll(newPkgs)
@@ -1862,7 +1857,7 @@ class CraftIconRepository(
     val toDelete = mutableListOf<String>()
 
     for (icon in icons) {
-      val pkgs = runCatching { json.decodeFromString<List<String>>(icon.mappedPackagesJson) }.getOrDefault(emptyList())
+      val pkgs = parseMappedPackagesFast(icon.mappedPackagesJson)
       val hasMatch = pkgs.any { installedPkgs.contains(it) }
       if (!hasMatch) {
         toDelete += icon.entryId
@@ -1886,7 +1881,7 @@ class CraftIconRepository(
     val toDelete = mutableListOf<String>()
 
     for (icon in icons) {
-      val pkgs = runCatching { json.decodeFromString<List<String>>(icon.mappedPackagesJson) }.getOrDefault(emptyList())
+      val pkgs = parseMappedPackagesFast(icon.mappedPackagesJson)
       if (pkgs.isEmpty()) {
         toDelete += icon.entryId
         icon.imagePath?.let { path -> runCatching { File(context.filesDir, path).delete() } }
@@ -1906,10 +1901,7 @@ class CraftIconRepository(
   suspend fun autoAssociateUnmappedIconsInPack(packId: String): Int = withContext(Dispatchers.IO) {
     if (packId.startsWith("installed:")) return@withContext 0
     val icons = dao.getIconsForPack(packId)
-    val unmapped = icons.filter { icon ->
-      runCatching { json.decodeFromString<List<String>>(icon.mappedPackagesJson) }
-        .getOrDefault(emptyList()).isEmpty()
-    }
+    val unmapped = icons.filter { icon -> parseMappedPackagesFast(icon.mappedPackagesJson).isEmpty() }
     if (unmapped.isEmpty()) return@withContext 0
 
     val installedMappings = dao.getAllAppMappingsSnapshot()
@@ -1928,7 +1920,7 @@ class CraftIconRepository(
     val nameToPkgs = HashMap<String, MutableSet<String>>()
     for (op in otherPacks) {
       for (oi in dao.getIconsForPack(op.packId)) {
-        val pkgs = runCatching { json.decodeFromString<List<String>>(oi.mappedPackagesJson) }.getOrDefault(emptyList())
+        val pkgs = parseMappedPackagesFast(oi.mappedPackagesJson)
         if (pkgs.isNotEmpty()) {
           if (oi.sha256.isNotEmpty()) sha256ToPkgs.getOrPut(oi.sha256) { mutableSetOf() }.addAll(pkgs)
           nameToPkgs.getOrPut(oi.drawableName.lowercase(Locale.ROOT)) { mutableSetOf() }.addAll(pkgs)
@@ -1958,7 +1950,7 @@ class CraftIconRepository(
     }
 
     if (updated.isNotEmpty()) {
-      dao.upsertManagedIcons(updated)
+      updated.chunked(1000).forEach { dao.upsertManagedIcons(it) }
       _catalogVersionFlow.update { it + 1 }
       syncAndAutoAdaptApps(forceResetAuto = false)
     }
@@ -1981,8 +1973,7 @@ class CraftIconRepository(
       val packIcons = dao.getIconsForPack(p.packId)
       val isTarget = targetPacks.any { it.packId == p.packId }
       for (icon in packIcons) {
-        val pkgs = runCatching { json.decodeFromString<List<String>>(icon.mappedPackagesJson) }
-          .getOrDefault(emptyList())
+        val pkgs = parseMappedPackagesFast(icon.mappedPackagesJson)
         if (pkgs.isNotEmpty()) {
           if (icon.sha256.isNotEmpty()) {
             sha256ToPkgs.getOrPut(icon.sha256) { mutableSetOf() }.addAll(pkgs)
@@ -2045,8 +2036,7 @@ class CraftIconRepository(
         val cleanPkg = targetPkgRaw.trim()
         if (cleanPkg.isEmpty()) continue
         val target = iconMap[entryId] ?: continue
-        val existingPkgs = runCatching { json.decodeFromString<List<String>>(target.mappedPackagesJson) }
-          .getOrDefault(emptyList()).toMutableList()
+        val existingPkgs = parseMappedPackagesFast(target.mappedPackagesJson).toMutableList()
         if (!existingPkgs.contains(cleanPkg)) {
           existingPkgs.add(0, cleanPkg)
         }
@@ -2102,8 +2092,7 @@ class CraftIconRepository(
     val icons = dao.getIconsForPack(packId)
     val target = icons.firstOrNull { it.entryId == entryId } ?: return@withContext
     val cleanPkg = targetPackageName.trim()
-    val existingPkgs = runCatching { json.decodeFromString<List<String>>(target.mappedPackagesJson) }
-      .getOrDefault(emptyList()).toMutableList()
+    val existingPkgs = parseMappedPackagesFast(target.mappedPackagesJson).toMutableList()
     if (cleanPkg.isNotEmpty() && !existingPkgs.contains(cleanPkg)) {
       existingPkgs.add(0, cleanPkg)
     }
@@ -2236,6 +2225,11 @@ class CraftIconRepository(
     } else {
       syncAndAutoAdaptApps(forceResetAuto = false)
     }
+  }
+
+  private fun parseMappedPackagesFast(raw: String): List<String> {
+    if (raw.isBlank() || raw == "[]") return emptyList()
+    return runCatching { json.decodeFromString<List<String>>(raw) }.getOrDefault(emptyList())
   }
 }
 

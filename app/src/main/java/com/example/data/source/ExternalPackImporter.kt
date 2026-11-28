@@ -28,6 +28,7 @@ import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
@@ -123,12 +124,41 @@ object ExternalPackImporter {
           }
         }
 
-        val appFilterMappings = LinkedHashMap<String, MutableList<String>>() // drawableName -> targetPackages
-        val drawableXmlNames = LinkedHashSet<String>()
-        val bestRasterCandidate = HashMap<String, Pair<Int, ZipEntry>>() // drawableName -> (priority, ZipEntry)
-        val bestVectorCandidate = HashMap<String, Pair<Int, ZipEntry>>() // drawableName -> (priority, ZipEntry)
+        importPackFromArchiveFile(
+          archiveFile = tempFile,
+          vaultDir = vaultDir,
+          packId = packId,
+          fileBaseName = fileBaseName,
+          detectedPkgHint = detectedPkg,
+          detectedLabelHint = detectedLabel,
+          onProgress = onProgress,
+        ).getOrThrow()
+      }
+    } finally {
+      runCatching { tempFile.delete() }
+    }
+  }
 
-        ZipFile(tempFile).use { zip ->
+  internal suspend fun importPackFromArchiveFile(
+    archiveFile: File,
+    vaultDir: File,
+    packId: String,
+    fileBaseName: String,
+    detectedPkgHint: String? = null,
+    detectedLabelHint: String? = null,
+    onProgress: ((done: Int, total: Int) -> Unit)? = null,
+  ): Result<ImportedPackResult> = withContext(Dispatchers.IO) {
+    runCatching {
+      vaultDir.mkdirs()
+      var detectedPkg: String? = detectedPkgHint
+      var detectedLabel: String? = detectedLabelHint
+
+      val appFilterMappings = LinkedHashMap<String, MutableList<String>>() // drawableName -> targetPackages
+      val drawableXmlNames = LinkedHashSet<String>()
+      val bestRasterCandidate = HashMap<String, Pair<Int, ZipEntry>>() // drawableName -> (priority, ZipEntry)
+      val bestVectorCandidate = HashMap<String, Pair<Int, ZipEntry>>() // drawableName -> (priority, ZipEntry)
+
+      ZipFile(archiveFile).use { zip ->
           val enumEntries = zip.entries()
           while (enumEntries.hasMoreElements()) {
             val ze = enumEntries.nextElement()
@@ -314,10 +344,7 @@ object ExternalPackImporter {
             iconCount = entries.size,
             entries = entries,
           )
-        }
       }
-    } finally {
-      runCatching { tempFile.delete() }
     }
   }
 
@@ -396,20 +423,35 @@ object ExternalPackImporter {
 
       val workerCount = Runtime.getRuntime().availableProcessors().coerceIn(4, 8)
       val results = mutableListOf<ImportedPackResult>()
+      var completedArchivesCount = 0
 
-      // 1. Process all discovered APK/ZIP archives concurrently
+      // 1. Process all discovered APK/ZIP archives concurrently with aggregated thread-safe progress
       if (archives.isNotEmpty()) {
         val archiveSem = Semaphore(minOf(3, workerCount))
+        val archiveProgressMap = ConcurrentHashMap<Int, Pair<Int, Int>>()
         val archiveResults = coroutineScope {
-          archives.map { (_, archiveUri) ->
+          archives.mapIndexed { idx, (_, archiveUri) ->
             async(Dispatchers.IO) {
               archiveSem.withPermit {
-                runCatching { importPackFromUri(context, archiveUri, onProgress).getOrThrow() }.getOrNull()
+                runCatching {
+                  importPackFromUri(context, archiveUri) { done, total ->
+                    archiveProgressMap[idx] = done to total
+                    var sumDone = 0
+                    var sumTotal = 0
+                    for ((d, t) in archiveProgressMap.values) {
+                      sumDone += d
+                      sumTotal += t
+                    }
+                    onProgress?.invoke(sumDone, sumTotal.coerceAtLeast(1))
+                  }.getOrThrow()
+                }.getOrNull()
               }
             }
           }.awaitAll()
         }
-        results.addAll(archiveResults.filterNotNull())
+        val validArchives = archiveResults.filterNotNull()
+        results.addAll(validArchives)
+        completedArchivesCount = validArchives.sumOf { it.iconCount }
       }
 
       // 2. If loose image files are present, package them into an imported icon pack in parallel
@@ -450,7 +492,8 @@ object ExternalPackImporter {
         }
 
         val totalLoose = looseTasks.size
-        onProgress?.invoke(0, totalLoose)
+        val grandTotal = completedArchivesCount + totalLoose
+        onProgress?.invoke(completedArchivesCount, grandTotal)
         val processedCount = AtomicInteger(0)
         val looseSem = Semaphore(workerCount)
 
@@ -461,7 +504,9 @@ object ExternalPackImporter {
                 val rawBytes = runCatching { cr.openInputStream(task.fileUri)?.use { it.readBytes() } }.getOrNull()
                 if (rawBytes == null || rawBytes.isEmpty()) {
                   val done = processedCount.incrementAndGet()
-                  if (done == totalLoose || done % 40 == 0) onProgress?.invoke(done, totalLoose)
+                  if (done == totalLoose || done % 40 == 0) {
+                    onProgress?.invoke(completedArchivesCount + done, grandTotal)
+                  }
                   return@withPermit null
                 }
 
@@ -473,7 +518,9 @@ object ExternalPackImporter {
                 }
 
                 val done = processedCount.incrementAndGet()
-                if (done == totalLoose || done % 40 == 0) onProgress?.invoke(done, totalLoose)
+                if (done == totalLoose || done % 40 == 0) {
+                  onProgress?.invoke(completedArchivesCount + done, grandTotal)
+                }
 
                 if (normalizedPng == null || normalizedPng.isEmpty()) return@withPermit null
 
@@ -611,9 +658,9 @@ object ExternalPackImporter {
     }
   }
 
-  private fun isPngHeader(bytes: ByteArray): Boolean {
-    return bytes.size >= 24 &&
-      bytes[0] == 0x89.toByte() &&
+  private fun readPngIhdrDimensions(bytes: ByteArray): Pair<Int, Int>? {
+    if (bytes.size < 33) return null
+    val isPng = bytes[0] == 0x89.toByte() &&
       bytes[1] == 0x50.toByte() &&
       bytes[2] == 0x4E.toByte() &&
       bytes[3] == 0x47.toByte() &&
@@ -621,20 +668,41 @@ object ExternalPackImporter {
       bytes[5] == 0x0A.toByte() &&
       bytes[6] == 0x1A.toByte() &&
       bytes[7] == 0x0A.toByte()
+    if (!isPng) return null
+
+    // IHDR chunk must be the first chunk right after the 8-byte signature (4-byte length + "IHDR")
+    val isIhdr = bytes[12] == 'I'.code.toByte() &&
+      bytes[13] == 'H'.code.toByte() &&
+      bytes[14] == 'D'.code.toByte() &&
+      bytes[15] == 'R'.code.toByte()
+    if (!isIhdr) return null
+
+    val width = ((bytes[16].toInt() and 0xFF) shl 24) or
+      ((bytes[17].toInt() and 0xFF) shl 16) or
+      ((bytes[18].toInt() and 0xFF) shl 8) or
+      (bytes[19].toInt() and 0xFF)
+    val height = ((bytes[20].toInt() and 0xFF) shl 24) or
+      ((bytes[21].toInt() and 0xFF) shl 16) or
+      ((bytes[22].toInt() and 0xFF) shl 8) or
+      (bytes[23].toInt() and 0xFF)
+    if (width <= 0 || height <= 0) return null
+    return width to height
   }
 
   private fun normalizeRasterToPng(rawBytes: ByteArray): ByteArray? {
     val maxDim = 288
+
+    // Pure-Kotlin PNG IHDR fast-path: skips BitmapFactory JNI completely for valid <=288px PNGs
+    val ihdrDims = readPngIhdrDimensions(rawBytes)
+    if (ihdrDims != null && ihdrDims.first <= maxDim && ihdrDims.second <= maxDim) {
+      return rawBytes
+    }
+
     val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, boundsOpts)
     val srcW = boundsOpts.outWidth
     val srcH = boundsOpts.outHeight
     if (srcW <= 0 || srcH <= 0) return null
-
-    // Fast-path: if it's already a PNG within target bounds, skip decode & re-encode completely!
-    if (isPngHeader(rawBytes) && srcW <= maxDim && srcH <= maxDim) {
-      return rawBytes
-    }
 
     var sampleSize = 1
     var halfW = srcW

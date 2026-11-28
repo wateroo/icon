@@ -111,6 +111,7 @@ fun IconPackManagerScreen(
   modifier: Modifier = Modifier,
 ) {
   val palette = LocalCraftPalette.current
+  val importProgress by viewModel.importProgressState.collectAsStateWithLifecycle()
   val diagnosticState by viewModel.diagnosticState.collectAsStateWithLifecycle()
   var showSearch by remember { mutableStateOf(false) }
   var showMakerDialog by remember { mutableStateOf(false) }
@@ -315,13 +316,13 @@ fun IconPackManagerScreen(
         }
       }
 
-      if (uiState.isBusy) {
+      if (importProgress.isBusy) {
         Column(
           modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 4.dp),
         ) {
-          val msg = uiState.busyMessage
+          val msg = importProgress.message
           if (!msg.isNullOrBlank()) {
             Text(
               text = msg,
@@ -330,7 +331,7 @@ fun IconPackManagerScreen(
               modifier = Modifier.padding(bottom = 4.dp),
             )
           }
-          val prog = uiState.busyProgress
+          val prog = importProgress.progress
           if (prog != null) {
             LinearProgressIndicator(
               progress = { prog },

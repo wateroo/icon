@@ -3,13 +3,20 @@ package com.example
 import com.example.data.source.ExternalPackImporter
 import com.example.domain.engine.apk.BinaryXmlDecoder
 import com.example.domain.engine.apk.BinaryXmlEncoder
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 class ExampleUnitTest {
 
@@ -237,5 +244,86 @@ class ExampleUnitTest {
     assertTrue((byId["e_alias"]?.topSuggestion?.confidenceScore ?: 0) >= 80)
 
     assertTrue(byId["e_unknown"]?.suggestions?.isEmpty() == true)
+  }
+
+  @Test
+  fun externalPackImporter_processes5200IconsConcurrentlyWithoutLoss() {
+    val totalIcons = 5200
+    val tempRoot = Files.createTempDirectory("crafticon_5k_test").toFile()
+    try {
+      val zipFile = File(tempRoot, "mega_pack_5200.zip")
+      val vaultDir = File(tempRoot, "vault")
+
+      // Minimal valid 64x64 PNG header + IHDR chunk (>= 33 bytes)
+      val minimalPng64x64 = ByteBuffer.allocate(33).order(ByteOrder.BIG_ENDIAN).apply {
+        put(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A))
+        putInt(13)
+        put(byteArrayOf('I'.code.toByte(), 'H'.code.toByte(), 'D'.code.toByte(), 'R'.code.toByte()))
+        putInt(64)
+        putInt(64)
+        put(8)
+        put(6)
+        put(0)
+        put(0)
+        put(0)
+        putInt(0)
+      }.array()
+
+      val appFilterBuilder = StringBuilder("<resources>\n")
+      appFilterBuilder.append("  <item component=\"ComponentInfo{com.tencent.mm/.Launcher}\" drawable=\"app_icon_0000\" />\n")
+      appFilterBuilder.append("  <item component=\"ComponentInfo{com.eg.android.AlipayGphone/.Main}\" drawable=\"app_icon_5199\" />\n")
+      appFilterBuilder.append("</resources>")
+
+      ZipOutputStream(zipFile.outputStream().buffered()).use { zos ->
+        zos.putNextEntry(ZipEntry("assets/appfilter.xml"))
+        zos.write(appFilterBuilder.toString().toByteArray(StandardCharsets.UTF_8))
+        zos.closeEntry()
+
+        val iconPayload = minimalPng64x64.copyOf(64)
+        for (i in 0 until totalIcons) {
+          val stem = String.format("app_icon_%04d", i)
+          // Vary payload slightly per entry so SHA-256 differs realistically
+          iconPayload[33] = (i and 0xFF).toByte()
+          iconPayload[34] = ((i ushr 8) and 0xFF).toByte()
+          zos.putNextEntry(ZipEntry("res/drawable-xxhdpi/$stem.png"))
+          zos.write(iconPayload)
+          zos.closeEntry()
+        }
+      }
+
+      val maxObservedDone = AtomicInteger(0)
+      val lastObservedTotal = AtomicInteger(0)
+
+      val result = runBlocking {
+        ExternalPackImporter.importPackFromArchiveFile(
+          archiveFile = zipFile,
+          vaultDir = vaultDir,
+          packId = "pack_test_5200",
+          fileBaseName = "MegaPack5200",
+          detectedPkgHint = "com.example.megapack5200",
+          detectedLabelHint = "MegaPack 5200",
+          onProgress = { done, total ->
+            maxObservedDone.accumulateAndGet(done, ::maxOf)
+            lastObservedTotal.set(total)
+          },
+        )
+      }.getOrThrow()
+
+      assertEquals(totalIcons, result.iconCount)
+      assertEquals(totalIcons, result.entries.size)
+      assertEquals("MegaPack 5200", result.name)
+      assertEquals("com.example.megapack5200", result.packageName)
+      assertEquals(totalIcons, maxObservedDone.get())
+      assertEquals(totalIcons, lastObservedTotal.get())
+
+      val byDrawable = result.entries.associateBy { it.drawableName }
+      assertEquals(listOf("com.tencent.mm"), byDrawable["app_icon_0000"]?.mappedPackages)
+      assertEquals(listOf("com.eg.android.AlipayGphone"), byDrawable["app_icon_5199"]?.mappedPackages)
+      assertNull(byDrawable["app_icon_2500"]?.pngBytes)
+      assertEquals(64, byDrawable["app_icon_2500"]?.sha256?.length)
+      assertTrue(File(vaultDir, "app_icon_2500.png").exists())
+    } finally {
+      tempRoot.deleteRecursively()
+    }
   }
 }

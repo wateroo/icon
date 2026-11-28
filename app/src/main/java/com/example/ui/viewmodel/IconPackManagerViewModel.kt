@@ -19,6 +19,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.util.Locale
 
@@ -44,9 +45,12 @@ data class PackFilterState(
   val onlyRedundant: Boolean = false,
   val sortBy: PackSortBy = PackSortBy.MATCH_COUNT,
   val isAscending: Boolean = false,
+)
+
+data class ImportProgressUiState(
   val isBusy: Boolean = false,
-  val busyMessage: String? = null,
-  val busyProgress: Float? = null,
+  val message: String? = null,
+  val progress: Float? = null,
 )
 
 data class IconPackManagerUiState(
@@ -60,9 +64,6 @@ data class IconPackManagerUiState(
   val onlyRedundant: Boolean = false,
   val sortBy: PackSortBy = PackSortBy.MATCH_COUNT,
   val isAscending: Boolean = false,
-  val isBusy: Boolean = false,
-  val busyMessage: String? = null,
-  val busyProgress: Float? = null,
 )
 
 data class UnmappedDiagnosticsUiState(
@@ -75,6 +76,9 @@ data class UnmappedDiagnosticsUiState(
 class IconPackManagerViewModel(private val repository: CraftIconRepository) : ViewModel() {
 
   private val filterState = MutableStateFlow(PackFilterState())
+
+  private val _importProgressState = MutableStateFlow(ImportProgressUiState())
+  val importProgressState: StateFlow<ImportProgressUiState> = _importProgressState.asStateFlow()
 
   private val _diagnosticState = MutableStateFlow(UnmappedDiagnosticsUiState())
   val diagnosticState: StateFlow<UnmappedDiagnosticsUiState> = _diagnosticState.asStateFlow()
@@ -122,9 +126,6 @@ class IconPackManagerViewModel(private val repository: CraftIconRepository) : Vi
       onlyRedundant = filter.onlyRedundant,
       sortBy = filter.sortBy,
       isAscending = filter.isAscending,
-      isBusy = filter.isBusy,
-      busyMessage = filter.busyMessage,
-      busyProgress = filter.busyProgress,
     )
   }.stateIn(
     scope = viewModelScope,
@@ -138,9 +139,9 @@ class IconPackManagerViewModel(private val repository: CraftIconRepository) : Vi
 
   fun refreshInstalledPacks() {
     viewModelScope.launch {
-      filterState.value = filterState.value.copy(isBusy = true)
+      _importProgressState.update { ImportProgressUiState(isBusy = true) }
       val found = repository.refreshInstalledPacksSnapshot()
-      filterState.value = filterState.value.copy(isBusy = false)
+      _importProgressState.update { ImportProgressUiState() }
       if (found.isNotEmpty()) {
         _events.tryEmit("已检测到 ${found.size} 个设备已安装图标包")
       }
@@ -148,49 +149,53 @@ class IconPackManagerViewModel(private val repository: CraftIconRepository) : Vi
   }
 
   fun updateSearchQuery(q: String) {
-    filterState.value = filterState.value.copy(searchQuery = q)
+    filterState.update { it.copy(searchQuery = q) }
   }
 
   fun selectSourceFilter(f: PackSourceFilter) {
-    filterState.value = filterState.value.copy(sourceFilter = f)
+    filterState.update { it.copy(sourceFilter = f) }
   }
 
   fun toggleOnlyEnabled(v: Boolean) {
-    filterState.value = filterState.value.copy(onlyEnabled = v)
+    filterState.update { it.copy(onlyEnabled = v) }
   }
 
   fun toggleOnlyHighMatch(v: Boolean) {
-    filterState.value = filterState.value.copy(onlyHighMatch = v)
+    filterState.update { it.copy(onlyHighMatch = v) }
   }
 
   fun toggleOnlyRedundant(v: Boolean) {
-    filterState.value = filterState.value.copy(onlyRedundant = v)
+    filterState.update { it.copy(onlyRedundant = v) }
   }
 
   fun setSortBy(sort: PackSortBy) {
-    val current = filterState.value
-    if (current.sortBy == sort) {
-      filterState.value = current.copy(isAscending = !current.isAscending)
-    } else {
-      filterState.value = current.copy(sortBy = sort, isAscending = false)
+    filterState.update { current ->
+      if (current.sortBy == sort) {
+        current.copy(isAscending = !current.isAscending)
+      } else {
+        current.copy(sortBy = sort, isAscending = false)
+      }
     }
   }
 
   fun importPack(uri: Uri) {
     viewModelScope.launch {
-      filterState.value = filterState.value.copy(
+      _importProgressState.value = ImportProgressUiState(
         isBusy = true,
-        busyMessage = "正在多线程解包图标资源...",
-        busyProgress = null,
+        message = "正在多线程解包图标资源...",
+        progress = null,
       )
       val res = repository.importExternalPack(uri) { done, total ->
         val progress = if (total > 0) (done.toFloat() / total.toFloat()).coerceIn(0f, 1f) else null
-        filterState.value = filterState.value.copy(
-          busyMessage = "正在多线程并发导入：$done / $total 枚图标",
-          busyProgress = progress,
-        )
+        _importProgressState.update {
+          it.copy(
+            isBusy = true,
+            message = "正在多线程并发导入：$done / $total 枚图标",
+            progress = progress,
+          )
+        }
       }
-      filterState.value = filterState.value.copy(isBusy = false, busyMessage = null, busyProgress = null)
+      _importProgressState.value = ImportProgressUiState()
       res.onSuccess {
         _events.emit("成功导入「${it.name}」（共 ${it.iconCount} 枚图标，已自动加入候选）")
       }.onFailure {
@@ -201,19 +206,22 @@ class IconPackManagerViewModel(private val repository: CraftIconRepository) : Vi
 
   fun importFolder(uri: Uri) {
     viewModelScope.launch {
-      filterState.value = filterState.value.copy(
+      _importProgressState.value = ImportProgressUiState(
         isBusy = true,
-        busyMessage = "正在扫描文件夹并开启多线程导入...",
-        busyProgress = null,
+        message = "正在扫描文件夹并开启多线程导入...",
+        progress = null,
       )
       val res = repository.importExternalFolder(uri) { done, total ->
         val progress = if (total > 0) (done.toFloat() / total.toFloat()).coerceIn(0f, 1f) else null
-        filterState.value = filterState.value.copy(
-          busyMessage = "文件夹并发导入中：$done / $total 枚图标",
-          busyProgress = progress,
-        )
+        _importProgressState.update {
+          it.copy(
+            isBusy = true,
+            message = "文件夹并发导入中：$done / $total 枚图标",
+            progress = progress,
+          )
+        }
       }
-      filterState.value = filterState.value.copy(isBusy = false, busyMessage = null, busyProgress = null)
+      _importProgressState.value = ImportProgressUiState()
       res.onSuccess { list ->
         val totalIcons = list.sumOf { it.iconCount }
         val names = list.joinToString("、") { it.name }
@@ -226,9 +234,9 @@ class IconPackManagerViewModel(private val repository: CraftIconRepository) : Vi
 
   fun cloneInstalledPack(packPackageName: String) {
     viewModelScope.launch {
-      filterState.value = filterState.value.copy(isBusy = true)
+      _importProgressState.value = ImportProgressUiState(isBusy = true, message = "正在多线程克隆图标包...")
       val res = repository.cloneInstalledPackToManaged(packPackageName)
-      filterState.value = filterState.value.copy(isBusy = false)
+      _importProgressState.value = ImportProgressUiState()
       res.onSuccess {
         _events.emit("已克隆为本地可编辑包：${it.name}（${it.iconCount} 枚）")
       }.onFailure {
@@ -248,7 +256,7 @@ class IconPackManagerViewModel(private val repository: CraftIconRepository) : Vi
     setAsPreferred: Boolean,
   ) {
     viewModelScope.launch {
-      filterState.value = filterState.value.copy(isBusy = true)
+      _importProgressState.value = ImportProgressUiState(isBusy = true, message = "正在整合与同步图标映射...")
       val res = repository.mergeManagedPacks(
         selectedPackIds = selectedPackIds,
         mergedName = mergedName,
@@ -259,7 +267,7 @@ class IconPackManagerViewModel(private val repository: CraftIconRepository) : Vi
         deleteSourcePacks = deleteSourcePacks,
         setAsPreferred = setAsPreferred,
       )
-      filterState.value = filterState.value.copy(isBusy = false)
+      _importProgressState.value = ImportProgressUiState()
       res.onSuccess {
         val cleanUpNote = when {
           deleteSourcePacks -> "，并已彻底移除被合并的源图标包"
@@ -283,9 +291,9 @@ class IconPackManagerViewModel(private val repository: CraftIconRepository) : Vi
 
   fun setPreferred(packId: String) {
     viewModelScope.launch {
-      filterState.value = filterState.value.copy(isBusy = true)
+      _importProgressState.value = ImportProgressUiState(isBusy = true)
       repository.setPackPreferred(packId, applyImmediately = true)
-      filterState.value = filterState.value.copy(isBusy = false)
+      _importProgressState.value = ImportProgressUiState()
       _events.emit("已设为首选图标包并更新应用适配")
     }
   }
