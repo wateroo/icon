@@ -8,6 +8,7 @@ import com.example.data.local.db.ManagedPackIconEntity
 import com.example.data.repository.CraftIconRepository
 import com.example.domain.model.AppAdaptationEntry
 import com.example.domain.model.ManagedIconPackSummary
+import com.example.domain.model.UnmappedIconDiagnosticItem
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -15,6 +16,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -43,6 +45,8 @@ data class PackFilterState(
   val sortBy: PackSortBy = PackSortBy.MATCH_COUNT,
   val isAscending: Boolean = false,
   val isBusy: Boolean = false,
+  val busyMessage: String? = null,
+  val busyProgress: Float? = null,
 )
 
 data class IconPackManagerUiState(
@@ -57,11 +61,23 @@ data class IconPackManagerUiState(
   val sortBy: PackSortBy = PackSortBy.MATCH_COUNT,
   val isAscending: Boolean = false,
   val isBusy: Boolean = false,
+  val busyMessage: String? = null,
+  val busyProgress: Float? = null,
+)
+
+data class UnmappedDiagnosticsUiState(
+  val isOpen: Boolean = false,
+  val isLoading: Boolean = false,
+  val selectedPackId: String? = null, // null = all enabled local packs
+  val items: List<UnmappedIconDiagnosticItem> = emptyList(),
 )
 
 class IconPackManagerViewModel(private val repository: CraftIconRepository) : ViewModel() {
 
   private val filterState = MutableStateFlow(PackFilterState())
+
+  private val _diagnosticState = MutableStateFlow(UnmappedDiagnosticsUiState())
+  val diagnosticState: StateFlow<UnmappedDiagnosticsUiState> = _diagnosticState.asStateFlow()
 
   private val _events = MutableSharedFlow<String>(extraBufferCapacity = 4)
   val events: SharedFlow<String> = _events.asSharedFlow()
@@ -107,6 +123,8 @@ class IconPackManagerViewModel(private val repository: CraftIconRepository) : Vi
       sortBy = filter.sortBy,
       isAscending = filter.isAscending,
       isBusy = filter.isBusy,
+      busyMessage = filter.busyMessage,
+      busyProgress = filter.busyProgress,
     )
   }.stateIn(
     scope = viewModelScope,
@@ -160,9 +178,19 @@ class IconPackManagerViewModel(private val repository: CraftIconRepository) : Vi
 
   fun importPack(uri: Uri) {
     viewModelScope.launch {
-      filterState.value = filterState.value.copy(isBusy = true)
-      val res = repository.importExternalPack(uri)
-      filterState.value = filterState.value.copy(isBusy = false)
+      filterState.value = filterState.value.copy(
+        isBusy = true,
+        busyMessage = "正在多线程解包图标资源...",
+        busyProgress = null,
+      )
+      val res = repository.importExternalPack(uri) { done, total ->
+        val progress = if (total > 0) (done.toFloat() / total.toFloat()).coerceIn(0f, 1f) else null
+        filterState.value = filterState.value.copy(
+          busyMessage = "正在多线程并发导入：$done / $total 枚图标",
+          busyProgress = progress,
+        )
+      }
+      filterState.value = filterState.value.copy(isBusy = false, busyMessage = null, busyProgress = null)
       res.onSuccess {
         _events.emit("成功导入「${it.name}」（共 ${it.iconCount} 枚图标，已自动加入候选）")
       }.onFailure {
@@ -173,9 +201,19 @@ class IconPackManagerViewModel(private val repository: CraftIconRepository) : Vi
 
   fun importFolder(uri: Uri) {
     viewModelScope.launch {
-      filterState.value = filterState.value.copy(isBusy = true)
-      val res = repository.importExternalFolder(uri)
-      filterState.value = filterState.value.copy(isBusy = false)
+      filterState.value = filterState.value.copy(
+        isBusy = true,
+        busyMessage = "正在扫描文件夹并开启多线程导入...",
+        busyProgress = null,
+      )
+      val res = repository.importExternalFolder(uri) { done, total ->
+        val progress = if (total > 0) (done.toFloat() / total.toFloat()).coerceIn(0f, 1f) else null
+        filterState.value = filterState.value.copy(
+          busyMessage = "文件夹并发导入中：$done / $total 枚图标",
+          busyProgress = progress,
+        )
+      }
+      filterState.value = filterState.value.copy(isBusy = false, busyMessage = null, busyProgress = null)
       res.onSuccess { list ->
         val totalIcons = list.sumOf { it.iconCount }
         val names = list.joinToString("、") { it.name }
@@ -203,6 +241,7 @@ class IconPackManagerViewModel(private val repository: CraftIconRepository) : Vi
     selectedPackIds: List<String>,
     mergedName: String,
     deduplicateByHash: Boolean,
+    keepOnlyMapped: Boolean,
     pruneUnmatched: Boolean,
     disableSourcePacks: Boolean,
     deleteSourcePacks: Boolean,
@@ -214,6 +253,7 @@ class IconPackManagerViewModel(private val repository: CraftIconRepository) : Vi
         selectedPackIds = selectedPackIds,
         mergedName = mergedName,
         deduplicateByHash = deduplicateByHash,
+        keepOnlyMapped = keepOnlyMapped,
         pruneUnmatched = pruneUnmatched,
         disableSourcePacks = disableSourcePacks,
         deleteSourcePacks = deleteSourcePacks,
@@ -264,6 +304,20 @@ class IconPackManagerViewModel(private val repository: CraftIconRepository) : Vi
     }
   }
 
+  fun cleanUnmappedIcons(packId: String) {
+    viewModelScope.launch {
+      val count = repository.cleanUnmappedIconsInPack(packId)
+      _events.emit("已清理 $count 枚未绑定包名的冗余图标")
+    }
+  }
+
+  fun autoAssociateUnmappedIcons(packId: String) {
+    viewModelScope.launch {
+      val count = repository.autoAssociateUnmappedIconsInPack(packId)
+      _events.emit(if (count > 0) "智能匹配成功：已为 $count 枚未绑定图标自动补齐应用包名！" else "未发现可自动匹配的本机应用")
+    }
+  }
+
   fun observePackIcons(packId: String): Flow<List<ManagedPackIconEntity>> =
     repository.observeIconsForPack(packId)
 
@@ -278,6 +332,111 @@ class IconPackManagerViewModel(private val repository: CraftIconRepository) : Vi
     viewModelScope.launch {
       repository.deletePackIconEntry(entryId, packId)
       _events.emit("已从图标包移除该图标")
+    }
+  }
+
+  fun openDiagnostics(packId: String? = null) {
+    _diagnosticState.value = UnmappedDiagnosticsUiState(
+      isOpen = true,
+      isLoading = true,
+      selectedPackId = packId,
+      items = emptyList(),
+    )
+    refreshDiagnostics(packId)
+  }
+
+  fun switchDiagnosticsPack(packId: String?) {
+    _diagnosticState.value = _diagnosticState.value.copy(
+      isLoading = true,
+      selectedPackId = packId,
+    )
+    refreshDiagnostics(packId)
+  }
+
+  fun closeDiagnostics() {
+    _diagnosticState.value = UnmappedDiagnosticsUiState()
+  }
+
+  private fun refreshDiagnostics(packId: String?) {
+    viewModelScope.launch {
+      val items = repository.diagnoseUnmappedIcons(packId)
+      _diagnosticState.value = _diagnosticState.value.copy(
+        isLoading = false,
+        selectedPackId = packId,
+        items = items,
+      )
+    }
+  }
+
+  fun bindDiagnosticIcon(entryId: String, packId: String, targetPackageName: String) {
+    viewModelScope.launch {
+      _diagnosticState.value = _diagnosticState.value.copy(
+        items = _diagnosticState.value.items.filterNot { it.entryId == entryId },
+      )
+      repository.applyDiagnosticBindings(listOf(Triple(entryId, packId, targetPackageName)))
+      _events.emit("已绑定包名 $targetPackageName 并同步至应用")
+    }
+  }
+
+  fun applyHighConfidenceDiagnostics() {
+    val highConfidence = _diagnosticState.value.items.filter { it.hasHighConfidence }
+    if (highConfidence.isEmpty()) {
+      _events.tryEmit("暂无高置信度的自动推测建议")
+      return
+    }
+    viewModelScope.launch {
+      _diagnosticState.value = _diagnosticState.value.copy(isLoading = true)
+      val bindings = highConfidence.mapNotNull { item ->
+        val top = item.topSuggestion ?: return@mapNotNull null
+        Triple(item.entryId, item.packId, top.packageName)
+      }
+      val count = repository.applyDiagnosticBindings(bindings)
+      val remaining = repository.diagnoseUnmappedIcons(_diagnosticState.value.selectedPackId)
+      _diagnosticState.value = _diagnosticState.value.copy(
+        isLoading = false,
+        items = remaining,
+      )
+      _events.emit("一键修复完成：已自动绑定 $count 枚高置信度图标！")
+    }
+  }
+
+  fun deleteDiagnosticIcon(entryId: String, packId: String) {
+    viewModelScope.launch {
+      _diagnosticState.value = _diagnosticState.value.copy(
+        items = _diagnosticState.value.items.filterNot { it.entryId == entryId },
+      )
+      repository.deleteDiagnosticEntries(listOf(entryId to packId))
+      _events.emit("已剔除该无效图标")
+    }
+  }
+
+  fun deleteNoSuggestionDiagnostics() {
+    val targets = _diagnosticState.value.items.filter { it.suggestions.isEmpty() }
+    if (targets.isEmpty()) return
+    viewModelScope.launch {
+      _diagnosticState.value = _diagnosticState.value.copy(isLoading = true)
+      val count = repository.deleteDiagnosticEntries(targets.map { it.entryId to it.packId })
+      val remaining = repository.diagnoseUnmappedIcons(_diagnosticState.value.selectedPackId)
+      _diagnosticState.value = _diagnosticState.value.copy(
+        isLoading = false,
+        items = remaining,
+      )
+      _events.emit("已批量剔除 $count 枚无线索无效图标")
+    }
+  }
+
+  fun deleteAllDiagnosticItems() {
+    val targets = _diagnosticState.value.items
+    if (targets.isEmpty()) return
+    viewModelScope.launch {
+      _diagnosticState.value = _diagnosticState.value.copy(isLoading = true)
+      val count = repository.deleteDiagnosticEntries(targets.map { it.entryId to it.packId })
+      val remaining = repository.diagnoseUnmappedIcons(_diagnosticState.value.selectedPackId)
+      _diagnosticState.value = _diagnosticState.value.copy(
+        isLoading = false,
+        items = remaining,
+      )
+      _events.emit("已彻底清理全部 $count 枚未绑定图标")
     }
   }
 

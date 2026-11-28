@@ -154,4 +154,88 @@ class ExampleUnitTest {
     assertEquals("M4,4 L44,44 Z", parsed?.paths?.first()?.pathData)
     assertEquals(0xFF112233L, parsed?.paths?.first()?.fillColorArgb)
   }
+
+  @Test
+  fun diagnosticsEngine_infersPackagesViaHashDottedAliasAndNoClue() {
+    val installedApps = listOf(
+      com.example.domain.engine.UnmappedIconDiagnosticsEngine.InstalledAppRef(
+        packageName = "com.tencent.mm",
+        appLabel = "微信",
+        pinyinKey = "微信|wx|com.tencent.mm",
+      ),
+      com.example.domain.engine.UnmappedIconDiagnosticsEngine.InstalledAppRef(
+        packageName = "com.mfcloudcalculate.networkdisk",
+        appLabel = "123云盘",
+        pinyinKey = "123云盘|123yp|com.mfcloudcalculate.networkdisk",
+      ),
+      com.example.domain.engine.UnmappedIconDiagnosticsEngine.InstalledAppRef(
+        packageName = "tv.danmaku.bili",
+        appLabel = "哔哩哔哩",
+        pinyinKey = "哔哩哔哩|blbl|tv.danmaku.bili",
+      ),
+    )
+
+    val icons = listOf(
+      com.example.domain.engine.UnmappedIconDiagnosticsEngine.UnmappedInputIcon(
+        entryId = "e_hash",
+        packId = "p1",
+        packName = "整合包",
+        packPackageName = "com.crafticon.merged.test",
+        drawableName = "icon650a3ba8",
+        title = "Icon650a3ba8",
+        imagePath = null,
+        sha256 = "sha_123pan",
+      ),
+      com.example.domain.engine.UnmappedIconDiagnosticsEngine.UnmappedInputIcon(
+        entryId = "e_dotted",
+        packId = "p1",
+        packName = "整合包",
+        packPackageName = "com.crafticon.merged.test",
+        drawableName = "com_tencent_mm",
+        title = "Com tencent mm",
+        imagePath = null,
+        sha256 = "sha_other_1",
+      ),
+      com.example.domain.engine.UnmappedIconDiagnosticsEngine.UnmappedInputIcon(
+        entryId = "e_alias",
+        packId = "p1",
+        packName = "整合包",
+        packPackageName = "com.crafticon.merged.test",
+        drawableName = "ic_bilibili_alt",
+        title = "Ic bilibili alt",
+        imagePath = null,
+        sha256 = "sha_other_2",
+      ),
+      com.example.domain.engine.UnmappedIconDiagnosticsEngine.UnmappedInputIcon(
+        entryId = "e_unknown",
+        packId = "p1",
+        packName = "整合包",
+        packPackageName = "com.crafticon.merged.test",
+        drawableName = "calendar_day_31",
+        title = "Calendar day 31",
+        imagePath = null,
+        sha256 = "sha_unknown",
+      ),
+    )
+
+    val report = com.example.domain.engine.UnmappedIconDiagnosticsEngine.diagnose(
+      unmappedIcons = icons,
+      installedApps = installedApps,
+      sha256ToPkgs = mapOf("sha_123pan" to setOf("com.mfcloudcalculate.networkdisk")),
+      installedDrawableToPkgs = emptyMap(),
+      otherPackDrawableToPkgs = emptyMap(),
+    )
+
+    val byId = report.associateBy { it.entryId }
+    assertEquals("com.mfcloudcalculate.networkdisk", byId["e_hash"]?.topSuggestion?.packageName)
+    assertEquals(100, byId["e_hash"]?.topSuggestion?.confidenceScore)
+
+    assertEquals("com.tencent.mm", byId["e_dotted"]?.topSuggestion?.packageName)
+    assertTrue((byId["e_dotted"]?.topSuggestion?.confidenceScore ?: 0) >= 90)
+
+    assertEquals("tv.danmaku.bili", byId["e_alias"]?.topSuggestion?.packageName)
+    assertTrue((byId["e_alias"]?.topSuggestion?.confidenceScore ?: 0) >= 80)
+
+    assertTrue(byId["e_unknown"]?.suggestions?.isEmpty() == true)
+  }
 }

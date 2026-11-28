@@ -13,6 +13,14 @@ import com.example.domain.engine.apk.BinaryXmlDecoder
 import com.example.domain.model.BaseShape
 import com.example.domain.model.CraftStyleRecipe
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -20,6 +28,7 @@ import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 
@@ -54,7 +63,29 @@ object ExternalPackImporter {
     "iconback", "iconupon", "iconmask", "icon_back", "icon_upon", "icon_mask", "shader",
   )
 
-  suspend fun importPackFromUri(context: Context, uri: Uri): Result<ImportedPackResult> = withContext(Dispatchers.IO) {
+  private val HEX_CHARS = "0123456789abcdef".toCharArray()
+  private val SANITIZE_REGEX = Regex("[^A-Za-z0-9_.-]")
+
+  private data class ZipIconTask(
+    val drawableName: String,
+    val safeFile: String,
+    val isVector: Boolean,
+    val rawBytes: ByteArray,
+  )
+
+  private data class LooseImageTask(
+    val fileName: String,
+    val fileUri: Uri,
+    val cleanStem: String,
+    val stemLower: String,
+    val safeFile: String,
+  )
+
+  suspend fun importPackFromUri(
+    context: Context,
+    uri: Uri,
+    onProgress: ((done: Int, total: Int) -> Unit)? = null,
+  ): Result<ImportedPackResult> = withContext(Dispatchers.IO) {
     val tempFile = File(context.cacheDir, "ext_pack_${UUID.randomUUID()}.apk")
     try {
       runCatching {
@@ -176,67 +207,102 @@ object ExternalPackImporter {
             addAll(bestVectorCandidate.keys)
           }
 
-          val entries = mutableListOf<ImportedIconEntry>()
+          val candidateTasks = mutableListOf<Triple<String, String, Pair<Boolean, ZipEntry>>>()
+          val seenStems = HashSet<String>(allCandidateNames.size)
           for (drawableName in allCandidateNames) {
             val isExplicitlyReferenced = referencedSet.contains(drawableName)
             if (!isExplicitlyReferenced && isLikelySystemOrHelperDrawable(drawableName)) {
               continue
             }
-
             val rasterZe = bestRasterCandidate[drawableName]?.second
             val vectorZe = bestVectorCandidate[drawableName]?.second
-            var normalizedPng: ByteArray? = null
+            val targetEntry = when {
+              rasterZe != null -> false to rasterZe
+              vectorZe != null -> true to vectorZe
+              else -> null
+            } ?: continue
 
-            if (rasterZe != null) {
-              val rawBytes = zip.getInputStream(rasterZe).use { it.readBytes() }
-              normalizedPng = normalizeRasterToPng(rawBytes)
-            } else if (vectorZe != null) {
-              val rawBytes = zip.getInputStream(vectorZe).use { it.readBytes() }
-              val parsed = if (BinaryXmlDecoder.isBinaryXml(rawBytes)) {
-                BinaryXmlDecoder.decodeVectorGraphic(rawBytes)
-              } else {
-                val text = String(rawBytes, StandardCharsets.UTF_8)
-                VectorParser.parse(text).getOrNull()
+            var safeFile = sanitizeFileStem(drawableName)
+            var suffix = 1
+            while (!seenStems.add(safeFile)) {
+              safeFile = "${sanitizeFileStem(drawableName)}_$suffix"
+              suffix++
+            }
+            candidateTasks += Triple(drawableName, safeFile, targetEntry)
+          }
+
+          val totalTasks = candidateTasks.size
+          require(totalTasks > 0) { "未能从所选文件解包出有效的图标资源" }
+          onProgress?.invoke(0, totalTasks)
+
+          val workerCount = Runtime.getRuntime().availableProcessors().coerceIn(4, 8)
+          val processedCount = AtomicInteger(0)
+          val workerResults = Array(workerCount) { ArrayList<ImportedIconEntry>(totalTasks / workerCount + 16) }
+
+          coroutineScope {
+            val channel = Channel<ZipIconTask>(capacity = 128)
+            val producer = launch(Dispatchers.IO) {
+              try {
+                for ((drawableName, safeFile, entryPair) in candidateTasks) {
+                  val (isVector, ze) = entryPair
+                  val rawBytes = runCatching { zip.getInputStream(ze).use { it.readBytes() } }.getOrNull()
+                  if (rawBytes != null && rawBytes.isNotEmpty()) {
+                    channel.send(ZipIconTask(drawableName, safeFile, isVector, rawBytes))
+                  } else {
+                    val done = processedCount.incrementAndGet()
+                    if (done == totalTasks || done % 40 == 0) {
+                      onProgress?.invoke(done, totalTasks)
+                    }
+                  }
+                }
+              } finally {
+                channel.close()
               }
-              if (parsed != null) {
-                val bmp = CraftRenderEngine.renderIcon(
-                  sizePx = 256,
-                  recipe = CraftStyleRecipe(
-                    baseShape = BaseShape.FRAMELESS,
-                    foregroundScale = 0.88f,
-                    foregroundShadow = 0f,
-                    outerShadowStrength = 0f,
-                  ),
-                  foregroundVector = parsed,
-                  bakeOuterShadow = false,
-                )
-                normalizedPng = ByteArrayOutputStream().use { out ->
-                  bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
-                  bmp.recycle()
-                  out.toByteArray()
+            }
+
+            val consumers = List(workerCount) { workerIdx ->
+              launch(Dispatchers.Default) {
+                val localList = workerResults[workerIdx]
+                for (task in channel) {
+                  val normalizedPng = if (!task.isVector) {
+                    normalizeRasterToPng(task.rawBytes)
+                  } else {
+                    renderVectorBytesToPng(task.rawBytes, isSvg = false)
+                  }
+
+                  if (normalizedPng != null && normalizedPng.isNotEmpty()) {
+                    val imgFile = File(vaultDir, "${task.safeFile}.png")
+                    imgFile.writeBytes(normalizedPng)
+                    val sha = sha256Bytes(normalizedPng)
+                    val targetPkgs = appFilterMappings[task.drawableName] ?: emptyList()
+                    val display = task.drawableName.replace('_', ' ').replaceFirstChar { it.uppercase() }
+                    localList += ImportedIconEntry(
+                      entryId = "${packId}_${task.safeFile}",
+                      drawableName = task.drawableName,
+                      safeFileName = "${task.safeFile}.png",
+                      title = display,
+                      category = finalName,
+                      mappedPackages = targetPkgs,
+                      pngBytes = null,
+                      sha256 = sha,
+                    )
+                  }
+
+                  val done = processedCount.incrementAndGet()
+                  if (done == totalTasks || done % 40 == 0) {
+                    onProgress?.invoke(done, totalTasks)
+                  }
                 }
               }
             }
 
-            if (normalizedPng == null || normalizedPng.isEmpty()) continue
+            producer.join()
+            consumers.joinAll()
+          }
 
-            val safeFile = sanitizeFileStem(drawableName)
-            val imgFile = File(vaultDir, "$safeFile.png")
-            imgFile.writeBytes(normalizedPng)
-            val sha = sha256Bytes(normalizedPng)
-
-            val targetPkgs = appFilterMappings[drawableName] ?: emptyList()
-            val display = drawableName.replace('_', ' ').replaceFirstChar { it.uppercase() }
-            entries += ImportedIconEntry(
-              entryId = "${packId}_$safeFile",
-              drawableName = drawableName,
-              safeFileName = "$safeFile.png",
-              title = display,
-              category = finalName,
-              mappedPackages = targetPkgs,
-              pngBytes = normalizedPng,
-              sha256 = sha,
-            )
+          val entries = ArrayList<ImportedIconEntry>(totalTasks)
+          for (list in workerResults) {
+            entries.addAll(list)
           }
 
           require(entries.isNotEmpty()) { "未能从所选文件解包出有效的图标资源" }
@@ -255,7 +321,11 @@ object ExternalPackImporter {
     }
   }
 
-  suspend fun importPacksFromFolderUri(context: Context, treeUri: Uri): Result<List<ImportedPackResult>> = withContext(Dispatchers.IO) {
+  suspend fun importPacksFromFolderUri(
+    context: Context,
+    treeUri: Uri,
+    onProgress: ((done: Int, total: Int) -> Unit)? = null,
+  ): Result<List<ImportedPackResult>> = withContext(Dispatchers.IO) {
     runCatching {
       val cr = context.contentResolver
       val rootDocId = if (DocumentsContract.isDocumentUri(context, treeUri)) {
@@ -324,17 +394,25 @@ object ExternalPackImporter {
 
       traverse(rootDocId, 0)
 
+      val workerCount = Runtime.getRuntime().availableProcessors().coerceIn(4, 8)
       val results = mutableListOf<ImportedPackResult>()
 
-      // 1. Process all discovered APK/ZIP archives
-      for ((_, archiveUri) in archives) {
-        val packResult = runCatching { importPackFromUri(context, archiveUri).getOrThrow() }.getOrNull()
-        if (packResult != null) {
-          results.add(packResult)
+      // 1. Process all discovered APK/ZIP archives concurrently
+      if (archives.isNotEmpty()) {
+        val archiveSem = Semaphore(minOf(3, workerCount))
+        val archiveResults = coroutineScope {
+          archives.map { (_, archiveUri) ->
+            async(Dispatchers.IO) {
+              archiveSem.withPermit {
+                runCatching { importPackFromUri(context, archiveUri, onProgress).getOrThrow() }.getOrNull()
+              }
+            }
+          }.awaitAll()
         }
+        results.addAll(archiveResults.filterNotNull())
       }
 
-      // 2. If loose image files are present, package them into an imported icon pack
+      // 2. If loose image files are present, package them into an imported icon pack in parallel
       if (looseImages.isNotEmpty()) {
         val packId = "pack_ext_${UUID.randomUUID().toString().take(8)}"
         val vaultDir = File(context.filesDir, "managed_packs/$packId").apply { mkdirs() }
@@ -357,97 +435,72 @@ object ExternalPackImporter {
           }
         }
 
-        val entries = mutableListOf<ImportedIconEntry>()
-        val seenStems = HashSet<String>()
-
-        for ((fileName, fileUri) in looseImages) {
-          val rawBytes = runCatching { cr.openInputStream(fileUri)?.use { it.readBytes() } }.getOrNull() ?: continue
-          val lowerName = fileName.lowercase(Locale.ROOT)
+        val seenStems = HashSet<String>(looseImages.size)
+        val looseTasks = looseImages.map { (fileName, fileUri) ->
           val stem = fileName.substringBeforeLast('.')
           val cleanStem = stripDrawableRef(stem)
           val stemLower = cleanStem.lowercase(Locale.ROOT)
-
-          var normalizedPng: ByteArray? = null
-          if (lowerName.endsWith(".svg")) {
-            val text = String(rawBytes, StandardCharsets.UTF_8)
-            val parsed = VectorParser.parse(text).getOrNull()
-            if (parsed != null) {
-              val bmp = CraftRenderEngine.renderIcon(
-                sizePx = 256,
-                recipe = CraftStyleRecipe(
-                  baseShape = BaseShape.FRAMELESS,
-                  foregroundScale = 0.88f,
-                  foregroundShadow = 0f,
-                  outerShadowStrength = 0f,
-                ),
-                foregroundVector = parsed,
-                bakeOuterShadow = false,
-              )
-              normalizedPng = ByteArrayOutputStream().use { out ->
-                bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
-                bmp.recycle()
-                out.toByteArray()
-              }
-            }
-          } else if (lowerName.endsWith(".xml")) {
-            val parsed = if (BinaryXmlDecoder.isBinaryXml(rawBytes)) {
-              BinaryXmlDecoder.decodeVectorGraphic(rawBytes)
-            } else {
-              val text = String(rawBytes, StandardCharsets.UTF_8)
-              VectorParser.parse(text).getOrNull()
-            }
-            if (parsed != null) {
-              val bmp = CraftRenderEngine.renderIcon(
-                sizePx = 256,
-                recipe = CraftStyleRecipe(
-                  baseShape = BaseShape.FRAMELESS,
-                  foregroundScale = 0.88f,
-                  foregroundShadow = 0f,
-                  outerShadowStrength = 0f,
-                ),
-                foregroundVector = parsed,
-                bakeOuterShadow = false,
-              )
-              normalizedPng = ByteArrayOutputStream().use { out ->
-                bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
-                bmp.recycle()
-                out.toByteArray()
-              }
-            }
-          } else {
-            normalizedPng = normalizeRasterToPng(rawBytes)
-          }
-
-          if (normalizedPng == null || normalizedPng.isEmpty()) continue
-
           var safeFile = sanitizeFileStem(cleanStem)
           var suffix = 1
           while (!seenStems.add(safeFile)) {
             safeFile = "${sanitizeFileStem(cleanStem)}_$suffix"
             suffix++
           }
+          LooseImageTask(fileName, fileUri, cleanStem, stemLower, safeFile)
+        }
 
-          val imgFile = File(vaultDir, "$safeFile.png")
-          imgFile.writeBytes(normalizedPng)
-          val sha = sha256Bytes(normalizedPng)
+        val totalLoose = looseTasks.size
+        onProgress?.invoke(0, totalLoose)
+        val processedCount = AtomicInteger(0)
+        val looseSem = Semaphore(workerCount)
 
-          val targetPkgs = appFilterMappings[stemLower]?.toList() ?: buildList {
-            if (cleanStem.contains('.') && cleanStem.length >= 6 && !cleanStem.contains(' ')) {
-              add(cleanStem)
+        val entries = coroutineScope {
+          looseTasks.map { task ->
+            async(Dispatchers.IO) {
+              looseSem.withPermit {
+                val rawBytes = runCatching { cr.openInputStream(task.fileUri)?.use { it.readBytes() } }.getOrNull()
+                if (rawBytes == null || rawBytes.isEmpty()) {
+                  val done = processedCount.incrementAndGet()
+                  if (done == totalLoose || done % 40 == 0) onProgress?.invoke(done, totalLoose)
+                  return@withPermit null
+                }
+
+                val lowerName = task.fileName.lowercase(Locale.ROOT)
+                val normalizedPng = when {
+                  lowerName.endsWith(".svg") -> renderVectorBytesToPng(rawBytes, isSvg = true)
+                  lowerName.endsWith(".xml") -> renderVectorBytesToPng(rawBytes, isSvg = false)
+                  else -> normalizeRasterToPng(rawBytes)
+                }
+
+                val done = processedCount.incrementAndGet()
+                if (done == totalLoose || done % 40 == 0) onProgress?.invoke(done, totalLoose)
+
+                if (normalizedPng == null || normalizedPng.isEmpty()) return@withPermit null
+
+                val imgFile = File(vaultDir, "${task.safeFile}.png")
+                imgFile.writeBytes(normalizedPng)
+                val sha = sha256Bytes(normalizedPng)
+
+                val targetPkgs = appFilterMappings[task.stemLower]?.toList() ?: buildList {
+                  if (task.cleanStem.contains('.') && task.cleanStem.length >= 6 && !task.cleanStem.contains(' ')) {
+                    add(task.cleanStem)
+                  }
+                }
+
+                val display = task.cleanStem.replace('_', ' ').replace('.', ' ').replaceFirstChar { it.uppercase() }
+                ImportedIconEntry(
+                  entryId = "${packId}_${task.safeFile}",
+                  drawableName = task.safeFile,
+                  safeFileName = "${task.safeFile}.png",
+                  title = display,
+                  category = finalName,
+                  mappedPackages = targetPkgs,
+                  pngBytes = null,
+                  sha256 = sha,
+                )
+              }
             }
-          }
-
-          val display = cleanStem.replace('_', ' ').replace('.', ' ').replaceFirstChar { it.uppercase() }
-          entries += ImportedIconEntry(
-            entryId = "${packId}_$safeFile",
-            drawableName = safeFile,
-            safeFileName = "$safeFile.png",
-            title = display,
-            category = finalName,
-            mappedPackages = targetPkgs,
-            pngBytes = normalizedPng,
-            sha256 = sha,
-          )
+          }.awaitAll().filterNotNull()
         }
 
         if (entries.isNotEmpty()) {
@@ -533,10 +586,68 @@ object ExternalPackImporter {
     return SYSTEM_DRAWABLE_PREFIXES.any { lower.startsWith(it) }
   }
 
+  private fun renderVectorBytesToPng(rawBytes: ByteArray, isSvg: Boolean): ByteArray? {
+    val parsed = if (!isSvg && BinaryXmlDecoder.isBinaryXml(rawBytes)) {
+      BinaryXmlDecoder.decodeVectorGraphic(rawBytes)
+    } else {
+      val text = String(rawBytes, StandardCharsets.UTF_8)
+      VectorParser.parse(text).getOrNull()
+    } ?: return null
+    val bmp = CraftRenderEngine.renderIcon(
+      sizePx = 256,
+      recipe = CraftStyleRecipe(
+        baseShape = BaseShape.FRAMELESS,
+        foregroundScale = 0.88f,
+        foregroundShadow = 0f,
+        outerShadowStrength = 0f,
+      ),
+      foregroundVector = parsed,
+      bakeOuterShadow = false,
+    )
+    return ByteArrayOutputStream().use { out ->
+      bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+      bmp.recycle()
+      out.toByteArray()
+    }
+  }
+
+  private fun isPngHeader(bytes: ByteArray): Boolean {
+    return bytes.size >= 24 &&
+      bytes[0] == 0x89.toByte() &&
+      bytes[1] == 0x50.toByte() &&
+      bytes[2] == 0x4E.toByte() &&
+      bytes[3] == 0x47.toByte() &&
+      bytes[4] == 0x0D.toByte() &&
+      bytes[5] == 0x0A.toByte() &&
+      bytes[6] == 0x1A.toByte() &&
+      bytes[7] == 0x0A.toByte()
+  }
+
   private fun normalizeRasterToPng(rawBytes: ByteArray): ByteArray? {
-    val bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size) ?: return null
+    val maxDim = 288
+    val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, boundsOpts)
+    val srcW = boundsOpts.outWidth
+    val srcH = boundsOpts.outHeight
+    if (srcW <= 0 || srcH <= 0) return null
+
+    // Fast-path: if it's already a PNG within target bounds, skip decode & re-encode completely!
+    if (isPngHeader(rawBytes) && srcW <= maxDim && srcH <= maxDim) {
+      return rawBytes
+    }
+
+    var sampleSize = 1
+    var halfW = srcW
+    var halfH = srcH
+    while (halfW / 2 >= maxDim && halfH / 2 >= maxDim) {
+      halfW /= 2
+      halfH /= 2
+      sampleSize *= 2
+    }
+
+    val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+    val bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts) ?: return null
     return try {
-      val maxDim = 288
       val finalBmp = if (bmp.width > maxDim || bmp.height > maxDim) {
         val scale = maxDim.toFloat() / maxOf(bmp.width, bmp.height).toFloat()
         val w = (bmp.width * scale).toInt().coerceAtLeast(1)
@@ -555,7 +666,7 @@ object ExternalPackImporter {
   }
 
   internal fun sanitizeFileStem(name: String): String {
-    return name.replace(Regex("[^A-Za-z0-9_.-]"), "_").ifBlank { "icon_${System.currentTimeMillis()}" }
+    return SANITIZE_REGEX.replace(name, "_").ifBlank { "icon_${System.currentTimeMillis()}" }
   }
 
   private fun queryDisplayName(context: Context, uri: Uri): String? {
@@ -569,7 +680,13 @@ object ExternalPackImporter {
   private fun sha256Bytes(bytes: ByteArray): String {
     return runCatching {
       val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
-      digest.joinToString("") { "%02x".format(it) }
+      val hex = CharArray(digest.size * 2)
+      for (i in digest.indices) {
+        val v = digest[i].toInt() and 0xFF
+        hex[i * 2] = HEX_CHARS[v ushr 4]
+        hex[i * 2 + 1] = HEX_CHARS[v and 0x0F]
+      }
+      String(hex)
     }.getOrDefault("")
   }
 }

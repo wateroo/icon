@@ -40,6 +40,7 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FilterList
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.ManageSearch
 import androidx.compose.material.icons.rounded.Merge
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Refresh
@@ -110,6 +111,7 @@ fun IconPackManagerScreen(
   modifier: Modifier = Modifier,
 ) {
   val palette = LocalCraftPalette.current
+  val diagnosticState by viewModel.diagnosticState.collectAsStateWithLifecycle()
   var showSearch by remember { mutableStateOf(false) }
   var showMakerDialog by remember { mutableStateOf(false) }
   var showMergeDialog by remember { mutableStateOf(false) }
@@ -225,6 +227,12 @@ fun IconPackManagerScreen(
           testTag = "action_merge_packs",
         )
         QuickActionCapsule(
+          icon = Icons.Rounded.ManageSearch,
+          label = "未匹配诊断",
+          onClick = { viewModel.openDiagnostics(null) },
+          testTag = "action_unmapped_diagnostics",
+        )
+        QuickActionCapsule(
           icon = Icons.Rounded.AutoFixHigh,
           label = "自制图标",
           onClick = { showMakerDialog = true },
@@ -308,10 +316,34 @@ fun IconPackManagerScreen(
       }
 
       if (uiState.isBusy) {
-        LinearProgressIndicator(
-          modifier = Modifier.fillMaxWidth().padding(top = 4.dp).height(2.dp),
-          color = palette.accent,
-        )
+        Column(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 4.dp),
+        ) {
+          val msg = uiState.busyMessage
+          if (!msg.isNullOrBlank()) {
+            Text(
+              text = msg,
+              style = MaterialTheme.typography.labelSmall,
+              color = palette.accent,
+              modifier = Modifier.padding(bottom = 4.dp),
+            )
+          }
+          val prog = uiState.busyProgress
+          if (prog != null) {
+            LinearProgressIndicator(
+              progress = { prog },
+              modifier = Modifier.fillMaxWidth().height(3.dp),
+              color = palette.accent,
+            )
+          } else {
+            LinearProgressIndicator(
+              modifier = Modifier.fillMaxWidth().height(2.dp),
+              color = palette.accent,
+            )
+          }
+        }
       }
 
       Spacer(modifier = Modifier.height(4.dp))
@@ -353,6 +385,7 @@ fun IconPackManagerScreen(
               onSetPreferred = { viewModel.setPreferred(pack.packId) },
               onCloneInstalled = { viewModel.cloneInstalledPack(pack.packageName) },
               onBrowseIcons = { browsingPack = pack },
+              onDiagnose = { viewModel.openDiagnostics(pack.packId) },
               onPrune = { viewModel.pruneRedundant(pack.packId) },
               onDelete = { viewModel.deletePack(pack.packId) },
             )
@@ -374,8 +407,8 @@ fun IconPackManagerScreen(
     MergePacksDialog(
       allPacks = uiState.allPacks,
       onDismiss = { showMergeDialog = false },
-      onConfirmMerge = { ids, name, dedup, prune, disableSrc, deleteSrc, setPref ->
-        viewModel.mergePacks(ids, name, dedup, prune, disableSrc, deleteSrc, setPref)
+      onConfirmMerge = { ids, name, dedup, keepOnlyMapped, prune, disableSrc, deleteSrc, setPref ->
+        viewModel.mergePacks(ids, name, dedup, keepOnlyMapped, prune, disableSrc, deleteSrc, setPref)
         showMergeDialog = false
       },
     )
@@ -388,6 +421,17 @@ fun IconPackManagerScreen(
       repository = repository,
       installedApps = uiState.installedApps,
       onDismiss = { browsingPack = null },
+    )
+  }
+
+  if (diagnosticState.isOpen) {
+    UnmappedDiagnosticsSheet(
+      state = diagnosticState,
+      localPacks = uiState.allPacks.filter { !it.isInstalledSystemPack },
+      installedApps = uiState.installedApps,
+      repository = repository,
+      viewModel = viewModel,
+      onDismiss = { viewModel.closeDiagnostics() },
     )
   }
 }
@@ -427,6 +471,7 @@ private fun ManagedPackCard(
   onSetPreferred: () -> Unit,
   onCloneInstalled: () -> Unit,
   onBrowseIcons: () -> Unit,
+  onDiagnose: () -> Unit,
   onPrune: () -> Unit,
   onDelete: () -> Unit,
 ) {
@@ -565,8 +610,13 @@ private fun ManagedPackCard(
             Text("管理图标", style = MaterialTheme.typography.labelMedium, color = palette.textPrimary)
           }
           if (pack.redundantCount > 0) {
+            TextButton(onClick = onDiagnose) {
+              Icon(Icons.Rounded.ManageSearch, contentDescription = null, modifier = Modifier.size(14.dp), tint = palette.accent)
+              Spacer(modifier = Modifier.width(4.dp))
+              Text("诊断修复", style = MaterialTheme.typography.labelMedium, color = palette.accent)
+            }
             TextButton(onClick = onPrune) {
-              Text("一键瘦身", style = MaterialTheme.typography.labelMedium, color = palette.accent)
+              Text("一键瘦身", style = MaterialTheme.typography.labelMedium, color = palette.textSecondary)
             }
           }
           TextButton(onClick = onDelete) {
@@ -586,6 +636,7 @@ private fun MergePacksDialog(
     selectedIds: List<String>,
     mergedName: String,
     dedupByHash: Boolean,
+    keepOnlyMapped: Boolean,
     pruneUnmatched: Boolean,
     disableSourcePacks: Boolean,
     deleteSourcePacks: Boolean,
@@ -596,6 +647,7 @@ private fun MergePacksDialog(
   val selectedOrder = remember { mutableStateListOf<String>() }
   var mergedName by remember { mutableStateOf("匠心整合图标包") }
   var dedupByHash by remember { mutableStateOf(true) }
+  var keepOnlyMapped by remember { mutableStateOf(true) }
   var pruneUnmatched by remember { mutableStateOf(false) }
   var setAsPreferred by remember { mutableStateOf(true) }
   var disableSourcePacks by remember { mutableStateOf(true) }
@@ -739,7 +791,19 @@ private fun MergePacksDialog(
         ) {
           Checkbox(checked = dedupByHash, onCheckedChange = { dedupByHash = it })
           Spacer(modifier = Modifier.width(4.dp))
-          Text("按图片 SHA-256 自动去除重复图标", style = MaterialTheme.typography.bodySmall)
+          Text("跨包比对图片 SHA-256 去重并合并包名映射", style = MaterialTheme.typography.bodySmall)
+        }
+
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          modifier = Modifier.fillMaxWidth().clickable { keepOnlyMapped = !keepOnlyMapped },
+        ) {
+          Checkbox(checked = keepOnlyMapped, onCheckedChange = { keepOnlyMapped = it })
+          Spacer(modifier = Modifier.width(4.dp))
+          Column {
+            Text("仅保留有对应包名的有效图标 (推荐)", style = MaterialTheme.typography.bodySmall, color = palette.textPrimary)
+            Text("自动过滤第三方包内置的无包名废弃素材，让图标包纯净高效", style = MaterialTheme.typography.labelSmall, color = palette.textTertiary)
+          }
         }
 
         Row(
@@ -748,7 +812,7 @@ private fun MergePacksDialog(
         ) {
           Checkbox(checked = pruneUnmatched, onCheckedChange = { pruneUnmatched = it })
           Spacer(modifier = Modifier.width(4.dp))
-          Text("按本机已安装应用精简未匹配图标", style = MaterialTheme.typography.bodySmall)
+          Text("进一步按本机已安装应用精简 (仅保留本机拥有的应用)", style = MaterialTheme.typography.bodySmall)
         }
       }
     },
@@ -759,6 +823,7 @@ private fun MergePacksDialog(
             selectedOrder.toList(),
             mergedName,
             dedupByHash,
+            keepOnlyMapped,
             pruneUnmatched,
             disableSourcePacks,
             deleteSourcePacks,
@@ -790,13 +855,27 @@ private fun PackIconsBrowserSheet(
   val icons by remember(pack.packId) { viewModel.observePackIcons(pack.packId) }
     .collectAsStateWithLifecycle(initialValue = emptyList())
   var query by remember { mutableStateOf("") }
+  var filterTab by remember { mutableStateOf(0) } // 0: 全部, 1: 已绑定, 2: 未绑定
   var remappingIcon by remember { mutableStateOf<ManagedPackIconEntity?>(null) }
+  var showCleanUnmappedConfirm by remember { mutableStateOf(false) }
 
-  val filtered = remember(icons, query) {
-    if (query.isBlank()) icons
+  val mappedIcons = remember(icons) {
+    icons.filter { it.mappedPackagesJson.isNotBlank() && it.mappedPackagesJson != "[]" }
+  }
+  val unmappedIcons = remember(icons) {
+    icons.filter { it.mappedPackagesJson.isBlank() || it.mappedPackagesJson == "[]" }
+  }
+
+  val filtered = remember(icons, query, filterTab, mappedIcons, unmappedIcons) {
+    val base = when (filterTab) {
+      1 -> mappedIcons
+      2 -> unmappedIcons
+      else -> icons
+    }
+    if (query.isBlank()) base
     else {
       val q = query.lowercase(Locale.ROOT)
-      icons.filter {
+      base.filter {
         it.title.lowercase(Locale.ROOT).contains(q) ||
           it.drawableName.lowercase(Locale.ROOT).contains(q) ||
           it.mappedPackagesJson.lowercase(Locale.ROOT).contains(q)
@@ -819,12 +898,78 @@ private fun PackIconsBrowserSheet(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
       ) {
-        Text(
-          text = "${pack.name} · 图标明细 (${filtered.size})",
-          style = MaterialTheme.typography.titleMedium,
-          color = palette.textPrimary,
+        Column(modifier = Modifier.weight(1f)) {
+          Text(
+            text = "${pack.name} · 图标管理",
+            style = MaterialTheme.typography.titleMedium,
+            color = palette.textPrimary,
+          )
+          Text(
+            text = "共 ${icons.size} 枚 (已绑定 ${mappedIcons.size} · 未绑定 ${unmappedIcons.size})",
+            style = MaterialTheme.typography.labelSmall,
+            color = palette.textSecondary,
+          )
+        }
+        if (unmappedIcons.isNotEmpty()) {
+          Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            TextButton(
+              onClick = {
+                onDismiss()
+                viewModel.openDiagnostics(pack.packId)
+              },
+              colors = ButtonDefaults.textButtonColors(contentColor = palette.accent),
+            ) {
+              Icon(Icons.Rounded.ManageSearch, contentDescription = null, modifier = Modifier.size(14.dp))
+              Spacer(modifier = Modifier.width(2.dp))
+              Text("诊断修复", style = MaterialTheme.typography.labelSmall)
+            }
+            TextButton(
+              onClick = { showCleanUnmappedConfirm = true },
+              colors = ButtonDefaults.textButtonColors(contentColor = palette.textTertiary),
+            ) {
+              Icon(Icons.Rounded.DeleteOutline, contentDescription = null, modifier = Modifier.size(14.dp))
+              Spacer(modifier = Modifier.width(2.dp))
+              Text("清理未绑定", style = MaterialTheme.typography.labelSmall)
+            }
+          }
+        }
+      }
+
+      Spacer(modifier = Modifier.height(8.dp))
+
+      Row(
+        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        FilterChip(
+          selected = filterTab == 0,
+          onClick = { filterTab = 0 },
+          label = { Text("全部 (${icons.size})") },
+          colors = FilterChipDefaults.filterChipColors(
+            selectedContainerColor = palette.accent.copy(alpha = 0.15f),
+            selectedLabelColor = palette.accent,
+          ),
+        )
+        FilterChip(
+          selected = filterTab == 1,
+          onClick = { filterTab = 1 },
+          label = { Text("已绑定应用 (${mappedIcons.size})") },
+          colors = FilterChipDefaults.filterChipColors(
+            selectedContainerColor = palette.accent.copy(alpha = 0.15f),
+            selectedLabelColor = palette.accent,
+          ),
+        )
+        FilterChip(
+          selected = filterTab == 2,
+          onClick = { filterTab = 2 },
+          label = { Text("未绑定包名 (${unmappedIcons.size})") },
+          colors = FilterChipDefaults.filterChipColors(
+            selectedContainerColor = palette.accent.copy(alpha = 0.15f),
+            selectedLabelColor = palette.accent,
+          ),
         )
       }
+
       Spacer(modifier = Modifier.height(8.dp))
       OutlinedTextField(
         value = query,
@@ -892,6 +1037,35 @@ private fun PackIconsBrowserSheet(
         }
       }
     }
+  }
+
+  if (showCleanUnmappedConfirm) {
+    AlertDialog(
+      onDismissRequest = { showCleanUnmappedConfirm = false },
+      containerColor = palette.cardSurface,
+      title = { Text("清理未绑定包名图标") },
+      text = {
+        Text(
+          "确定从该图标包中移除所有未绑定包名的 ${unmappedIcons.size} 枚图标吗？移除后图标包将仅保留已映射到应用的有效图标，包体积与列表都会更加轻快。",
+          style = MaterialTheme.typography.bodyMedium,
+          color = palette.textSecondary,
+        )
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            viewModel.cleanUnmappedIcons(pack.packId)
+            showCleanUnmappedConfirm = false
+          },
+          colors = ButtonDefaults.buttonColors(containerColor = palette.accent),
+        ) {
+          Text("确认清理")
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { showCleanUnmappedConfirm = false }) { Text("取消") }
+      },
+    )
   }
 
   remappingIcon?.let { targetIcon ->

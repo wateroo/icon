@@ -159,4 +159,27 @@ data class ManagedIconPackSummary(
   val isInstalledSystemPack: Boolean = false,
 )
 
+@Immutable
+data class InferredAppSuggestion(
+  val packageName: String,
+  val appLabel: String,
+  val confidenceScore: Int,
+  val reason: String,
+)
+
+@Immutable
+data class UnmappedIconDiagnosticItem(
+  val entryId: String,
+  val packId: String,
+  val packName: String,
+  val packPackageName: String,
+  val drawableName: String,
+  val title: String,
+  val imagePath: String?,
+  val suggestions: List<InferredAppSuggestion>,
+) {
+  val topSuggestion: InferredAppSuggestion? get() = suggestions.firstOrNull()
+  val hasHighConfidence: Boolean get() = (topSuggestion?.confidenceScore ?: 0) >= 80
+}
+
 

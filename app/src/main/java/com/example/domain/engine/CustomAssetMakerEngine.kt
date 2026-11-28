@@ -74,10 +74,18 @@ object CustomAssetMakerEngine {
     return out.toByteArray()
   }
 
+  private val HEX_CHARS = "0123456789abcdef".toCharArray()
+
   fun sha256Bytes(bytes: ByteArray): String {
     return runCatching {
       val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
-      digest.joinToString("") { "%02x".format(it) }
+      val hex = CharArray(digest.size * 2)
+      for (i in digest.indices) {
+        val v = digest[i].toInt() and 0xFF
+        hex[i * 2] = HEX_CHARS[v ushr 4]
+        hex[i * 2 + 1] = HEX_CHARS[v and 0x0F]
+      }
+      String(hex)
     }.getOrDefault("")
   }
 }

@@ -30,6 +30,7 @@ import com.example.domain.engine.BuiltinCraftGlyphs
 import com.example.domain.engine.CraftRenderEngine
 import com.example.domain.engine.CustomAssetMakerEngine
 import com.example.domain.engine.PinyinSearchUtil
+import com.example.domain.engine.UnmappedIconDiagnosticsEngine
 import com.example.domain.engine.VectorParser
 import com.example.domain.engine.apk.ApkPackagerEngine
 import com.example.domain.model.AdaptationStatus
@@ -47,8 +48,12 @@ import com.example.domain.model.InstalledIconPackInfo
 import com.example.domain.model.ManagedIconPackSummary
 import com.example.domain.model.PackBuildSnapshot
 import com.example.domain.model.ParsedVectorGraphic
+import com.example.domain.model.UnmappedIconDiagnosticItem
 import com.example.domain.model.VectorPathElement
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -57,6 +62,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -1382,9 +1389,12 @@ class CraftIconRepository(
     installedSummaries + managedSummaries
   }.flowOn(Dispatchers.Default)
 
-  suspend fun importExternalPack(uri: Uri): Result<ImportedPackResult> = withContext(Dispatchers.IO) {
+  suspend fun importExternalPack(
+    uri: Uri,
+    onProgress: ((done: Int, total: Int) -> Unit)? = null,
+  ): Result<ImportedPackResult> = withContext(Dispatchers.IO) {
     runCatching {
-      val res = ExternalPackImporter.importPackFromUri(context, uri).getOrThrow()
+      val res = ExternalPackImporter.importPackFromUri(context, uri, onProgress).getOrThrow()
       val now = System.currentTimeMillis()
       dao.upsertManagedPack(
         ManagedPackEntity(
@@ -1412,16 +1422,19 @@ class CraftIconRepository(
           isVector = false,
         )
       }
-      dao.upsertManagedIcons(iconEntities)
+      iconEntities.chunked(1000).forEach { dao.upsertManagedIcons(it) }
       _catalogVersionFlow.update { it + 1 }
       syncAndAutoAdaptApps(forceResetAuto = false)
       res
     }
   }
 
-  suspend fun importExternalFolder(treeUri: Uri): Result<List<ImportedPackResult>> = withContext(Dispatchers.IO) {
+  suspend fun importExternalFolder(
+    treeUri: Uri,
+    onProgress: ((done: Int, total: Int) -> Unit)? = null,
+  ): Result<List<ImportedPackResult>> = withContext(Dispatchers.IO) {
     runCatching {
-      val packResults = ExternalPackImporter.importPacksFromFolderUri(context, treeUri).getOrThrow()
+      val packResults = ExternalPackImporter.importPacksFromFolderUri(context, treeUri, onProgress).getOrThrow()
       val now = System.currentTimeMillis()
       for (res in packResults) {
         dao.upsertManagedPack(
@@ -1450,7 +1463,7 @@ class CraftIconRepository(
             isVector = false,
           )
         }
-        dao.upsertManagedIcons(iconEntities)
+        iconEntities.chunked(1000).forEach { dao.upsertManagedIcons(it) }
       }
       _catalogVersionFlow.update { it + 1 }
       syncAndAutoAdaptApps(forceResetAuto = false)
@@ -1468,30 +1481,46 @@ class CraftIconRepository(
 
       val packId = "pack_clone_${UUID.randomUUID().toString().take(8)}"
       val vaultDir = File(context.filesDir, "managed_packs/$packId").apply { mkdirs() }
-      val iconEntities = mutableListOf<ManagedPackIconEntity>()
-
-      for (item in catalog) {
-        val drawableName = item.drawableName ?: continue
-        val bmp = scanner.loadPackDrawableBitmap(info.packageName, drawableName, 256) ?: continue
-        val pngBytes = ByteArrayOutputStream().use { out ->
-          bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
-          bmp.recycle()
-          out.toByteArray()
+      val workerCount = Runtime.getRuntime().availableProcessors().coerceIn(4, 8)
+      val sem = Semaphore(workerCount)
+      val seenStems = HashSet<String>(catalog.size)
+      val cloneTasks = catalog.mapNotNull { item ->
+        val drawableName = item.drawableName ?: return@mapNotNull null
+        var safeStem = ExternalPackImporter.sanitizeFileStem(drawableName)
+        var suffix = 1
+        while (!seenStems.add(safeStem)) {
+          safeStem = "${ExternalPackImporter.sanitizeFileStem(drawableName)}_$suffix"
+          suffix++
         }
-        val safeStem = ExternalPackImporter.sanitizeFileStem(drawableName)
-        File(vaultDir, "$safeStem.png").writeBytes(pngBytes)
-        val sha = CustomAssetMakerEngine.sha256Bytes(pngBytes)
-        iconEntities += ManagedPackIconEntity(
-          entryId = "${packId}_$safeStem",
-          packId = packId,
-          drawableName = drawableName,
-          title = item.name,
-          category = info.label,
-          mappedPackagesJson = json.encodeToString(item.mappedPackages),
-          imagePath = "managed_packs/$packId/$safeStem.png",
-          sha256 = sha,
-          isVector = false,
-        )
+        Triple(item, drawableName, safeStem)
+      }
+
+      val iconEntities = coroutineScope {
+        cloneTasks.map { (item, drawableName, safeStem) ->
+          async(Dispatchers.IO) {
+            sem.withPermit {
+              val bmp = scanner.loadPackDrawableBitmap(info.packageName, drawableName, 256) ?: return@withPermit null
+              val pngBytes = ByteArrayOutputStream().use { out ->
+                bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+                bmp.recycle()
+                out.toByteArray()
+              }
+              File(vaultDir, "$safeStem.png").writeBytes(pngBytes)
+              val sha = CustomAssetMakerEngine.sha256Bytes(pngBytes)
+              ManagedPackIconEntity(
+                entryId = "${packId}_$safeStem",
+                packId = packId,
+                drawableName = drawableName,
+                title = item.name,
+                category = info.label,
+                mappedPackagesJson = json.encodeToString(item.mappedPackages),
+                imagePath = "managed_packs/$packId/$safeStem.png",
+                sha256 = sha,
+                isVector = false,
+              )
+            }
+          }
+        }.awaitAll().filterNotNull()
       }
 
       require(iconEntities.isNotEmpty()) { "未能提取出有效图标位图" }
@@ -1508,7 +1537,7 @@ class CraftIconRepository(
         updatedAtMillis = now,
       )
       dao.upsertManagedPack(entity)
-      dao.upsertManagedIcons(iconEntities)
+      iconEntities.chunked(1000).forEach { dao.upsertManagedIcons(it) }
       _catalogVersionFlow.update { it + 1 }
       syncAndAutoAdaptApps(forceResetAuto = false)
       entity
@@ -1519,6 +1548,7 @@ class CraftIconRepository(
     selectedPackIds: List<String>,
     mergedName: String,
     deduplicateByHash: Boolean = true,
+    keepOnlyMapped: Boolean = true,
     pruneUnmatched: Boolean = false,
     disableSourcePacks: Boolean = true,
     deleteSourcePacks: Boolean = false,
@@ -1537,31 +1567,118 @@ class CraftIconRepository(
         }
       }
 
-      val installedAppPkgs = dao.getAllAppMappingsSnapshot().map { it.packageName }.toSet()
+      val installedMappings = dao.getAllAppMappingsSnapshot()
+      val installedAppPkgs = installedMappings.map { it.packageName }.toSet()
+      val labelToPkg = HashMap<String, String>()
+      val simpleNameToPkg = HashMap<String, String>()
+      for (m in installedMappings) {
+        val cleanLabel = m.appLabel.lowercase(Locale.ROOT).trim()
+        if (cleanLabel.isNotBlank()) {
+          labelToPkg[cleanLabel] = m.packageName
+        }
+        val cleanSimple = m.packageName.substringAfterLast('.').lowercase(Locale.ROOT)
+        if (cleanSimple.isNotBlank()) {
+          simpleNameToPkg[cleanSimple] = m.packageName
+        }
+      }
+
+      // Collect all source icons in priority order
+      val allSrcIcons = resolvedRoomPackIds.map { id -> id to dao.getIconsForPack(id) }
+
+      // Cross-pack mapping aggregation:
+      // Map sha256 -> package mappings, and drawableName -> package mappings
+      val globalHashToPkgs = HashMap<String, MutableSet<String>>()
+      val globalHashToBestTitle = HashMap<String, String>()
+      val globalNameToPkgs = HashMap<String, MutableSet<String>>()
+      val globalNameToBestTitle = HashMap<String, String>()
+
+      for ((_, icons) in allSrcIcons) {
+        for (icon in icons) {
+          val pkgs = runCatching { json.decodeFromString<List<String>>(icon.mappedPackagesJson) }
+            .getOrDefault(emptyList())
+          val resolvedPkgs = pkgs.toMutableSet()
+
+          if (resolvedPkgs.isEmpty()) {
+            val titleKey = icon.title.lowercase(Locale.ROOT).trim()
+            labelToPkg[titleKey]?.let { resolvedPkgs.add(it) }
+            val norm = icon.drawableName.lowercase(Locale.ROOT)
+            val dotted = norm.replace('_', '.')
+            if (installedAppPkgs.contains(dotted)) {
+              resolvedPkgs.add(dotted)
+            } else {
+              simpleNameToPkg[norm]?.let { resolvedPkgs.add(it) }
+            }
+          }
+
+          if (resolvedPkgs.isNotEmpty()) {
+            if (icon.sha256.isNotEmpty()) {
+              globalHashToPkgs.getOrPut(icon.sha256) { mutableSetOf() }.addAll(resolvedPkgs)
+            }
+            globalNameToPkgs.getOrPut(icon.drawableName.lowercase(Locale.ROOT)) { mutableSetOf() }.addAll(resolvedPkgs)
+          }
+
+          val isGeneric = icon.title.startsWith("icon", ignoreCase = true) ||
+            (icon.title.any { it.isDigit() } && icon.title.length > 8)
+          if (!isGeneric && icon.title.isNotBlank()) {
+            if (icon.sha256.isNotEmpty() && !globalHashToBestTitle.containsKey(icon.sha256)) {
+              globalHashToBestTitle[icon.sha256] = icon.title
+            }
+            if (!globalNameToBestTitle.containsKey(icon.drawableName.lowercase(Locale.ROOT))) {
+              globalNameToBestTitle[icon.drawableName.lowercase(Locale.ROOT)] = icon.title
+            }
+          }
+        }
+      }
+
       val newPackId = "pack_merged_${UUID.randomUUID().toString().take(8)}"
       val vaultDir = File(context.filesDir, "managed_packs/$newPackId").apply { mkdirs() }
       val cleanName = mergedName.trim().ifEmpty { "整合图标包" }
       val cleanSlug = cleanName.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9]"), "").ifEmpty { "merged" }.take(14)
 
-      val seenHashes = HashSet<String>()
+      val seenHashes = HashMap<String, ManagedPackIconEntity>()
       val seenPackages = HashSet<String>()
       val usedStems = HashSet<String>()
       val mergedIcons = mutableListOf<ManagedPackIconEntity>()
+      val pendingCopies = mutableListOf<Pair<File, File>>()
 
-      for (srcPackId in resolvedRoomPackIds) {
-        val icons = dao.getIconsForPack(srcPackId)
+      for ((_, icons) in allSrcIcons) {
         for (icon in icons) {
-          if (deduplicateByHash && icon.sha256.isNotEmpty() && !seenHashes.add(icon.sha256)) {
+          val directMapped = runCatching { json.decodeFromString<List<String>>(icon.mappedPackagesJson) }
+            .getOrDefault(emptyList()).toMutableSet()
+
+          // Inherit package mappings from identical icons (SHA-256) or same drawable name in other packs
+          if (icon.sha256.isNotEmpty()) {
+            globalHashToPkgs[icon.sha256]?.let { directMapped.addAll(it) }
+          }
+          globalNameToPkgs[icon.drawableName.lowercase(Locale.ROOT)]?.let { directMapped.addAll(it) }
+          labelToPkg[icon.title.lowercase(Locale.ROOT).trim()]?.let { directMapped.add(it) }
+
+          // If deduplicating by SHA-256 and this exact image was already added by a higher-priority pack:
+          if (deduplicateByHash && icon.sha256.isNotEmpty() && seenHashes.containsKey(icon.sha256)) {
+            val existing = seenHashes[icon.sha256]!!
+            val existingPkgs = runCatching { json.decodeFromString<List<String>>(existing.mappedPackagesJson) }
+              .getOrDefault(emptyList()).toMutableSet()
+            val newPkgs = directMapped.filter { seenPackages.add(it) }
+            if (newPkgs.isNotEmpty()) {
+              existingPkgs.addAll(newPkgs)
+              val updatedExisting = existing.copy(mappedPackagesJson = json.encodeToString(existingPkgs.toList()))
+              seenHashes[icon.sha256] = updatedExisting
+              val idx = mergedIcons.indexOfFirst { it.entryId == existing.entryId }
+              if (idx >= 0) mergedIcons[idx] = updatedExisting
+            }
             continue
           }
-          val mapped = runCatching { json.decodeFromString<List<String>>(icon.mappedPackagesJson) }
-            .getOrDefault(emptyList())
-          val effectiveMapped = if (mapped.isNotEmpty()) {
-            mapped.filter { seenPackages.add(it) }
+
+          val effectiveMapped = if (directMapped.isNotEmpty()) {
+            directMapped.filter { seenPackages.add(it) }
           } else {
             emptyList()
           }
-          if (mapped.isNotEmpty() && effectiveMapped.isEmpty()) continue
+
+          // If keepOnlyMapped is true, discard unmapped icons
+          if (keepOnlyMapped && directMapped.isEmpty()) continue
+
+          // If pruneUnmatched is true, discard icons not installed on this device
           if (pruneUnmatched && effectiveMapped.none { installedAppPkgs.contains(it) }) continue
 
           val srcFile = icon.imagePath?.let { File(context.filesDir, it) }
@@ -1574,23 +1691,43 @@ class CraftIconRepository(
             suffix++
           }
           val destFile = File(vaultDir, "$stem.png")
-          srcFile.copyTo(destFile, overwrite = true)
+          pendingCopies += srcFile to destFile
 
-          mergedIcons += ManagedPackIconEntity(
+          val bestTitle = globalHashToBestTitle[icon.sha256]
+            ?: globalNameToBestTitle[icon.drawableName.lowercase(Locale.ROOT)]
+            ?: icon.title
+
+          val mergedIcon = ManagedPackIconEntity(
             entryId = "${newPackId}_$stem",
             packId = newPackId,
             drawableName = stem,
-            title = icon.title,
+            title = bestTitle,
             category = cleanName,
             mappedPackagesJson = json.encodeToString(effectiveMapped),
             imagePath = "managed_packs/$newPackId/$stem.png",
             sha256 = icon.sha256,
             isVector = icon.isVector,
           )
+
+          if (icon.sha256.isNotEmpty()) {
+            seenHashes[icon.sha256] = mergedIcon
+          }
+          mergedIcons += mergedIcon
         }
       }
 
       require(mergedIcons.isNotEmpty()) { "合并后未留下有效图标（请检查是否开启了过度精简）" }
+
+      // Copy icon PNGs in parallel across bounded IO workers
+      val copySem = Semaphore(Runtime.getRuntime().availableProcessors().coerceIn(4, 8))
+      coroutineScope {
+        pendingCopies.map { (src, dest) ->
+          async(Dispatchers.IO) {
+            copySem.withPermit { src.copyTo(dest, overwrite = true) }
+          }
+        }.awaitAll()
+      }
+
       val now = System.currentTimeMillis()
       val entity = ManagedPackEntity(
         packId = newPackId,
@@ -1604,7 +1741,7 @@ class CraftIconRepository(
         updatedAtMillis = now,
       )
       dao.upsertManagedPack(entity)
-      dao.upsertManagedIcons(mergedIcons)
+      mergedIcons.chunked(1000).forEach { dao.upsertManagedIcons(it) }
 
       if (deleteSourcePacks) {
         for (id in selectedPackIds) {
@@ -1727,13 +1864,12 @@ class CraftIconRepository(
     for (icon in icons) {
       val pkgs = runCatching { json.decodeFromString<List<String>>(icon.mappedPackagesJson) }.getOrDefault(emptyList())
       val hasMatch = pkgs.any { installedPkgs.contains(it) }
-      if (!hasMatch && pkgs.isNotEmpty()) {
+      if (!hasMatch) {
         toDelete += icon.entryId
+        icon.imagePath?.let { path -> runCatching { File(context.filesDir, path).delete() } }
       }
     }
-    for (id in toDelete) {
-      dao.deleteIconEntry(id)
-    }
+    toDelete.chunked(500).forEach { dao.deleteIconEntries(it) }
     val pack = dao.getManagedPack(packId)
     if (pack != null) {
       val remaining = dao.getIconsForPack(packId).size
@@ -1742,6 +1878,222 @@ class CraftIconRepository(
     _catalogVersionFlow.update { it + 1 }
     syncAndAutoAdaptApps(forceResetAuto = false)
     toDelete.size
+  }
+
+  suspend fun cleanUnmappedIconsInPack(packId: String): Int = withContext(Dispatchers.IO) {
+    if (packId.startsWith("installed:")) return@withContext 0
+    val icons = dao.getIconsForPack(packId)
+    val toDelete = mutableListOf<String>()
+
+    for (icon in icons) {
+      val pkgs = runCatching { json.decodeFromString<List<String>>(icon.mappedPackagesJson) }.getOrDefault(emptyList())
+      if (pkgs.isEmpty()) {
+        toDelete += icon.entryId
+        icon.imagePath?.let { path -> runCatching { File(context.filesDir, path).delete() } }
+      }
+    }
+    toDelete.chunked(500).forEach { dao.deleteIconEntries(it) }
+    val pack = dao.getManagedPack(packId)
+    if (pack != null) {
+      val remaining = dao.getIconsForPack(packId).size
+      dao.upsertManagedPack(pack.copy(iconCount = remaining, updatedAtMillis = System.currentTimeMillis()))
+    }
+    _catalogVersionFlow.update { it + 1 }
+    syncAndAutoAdaptApps(forceResetAuto = false)
+    toDelete.size
+  }
+
+  suspend fun autoAssociateUnmappedIconsInPack(packId: String): Int = withContext(Dispatchers.IO) {
+    if (packId.startsWith("installed:")) return@withContext 0
+    val icons = dao.getIconsForPack(packId)
+    val unmapped = icons.filter { icon ->
+      runCatching { json.decodeFromString<List<String>>(icon.mappedPackagesJson) }
+        .getOrDefault(emptyList()).isEmpty()
+    }
+    if (unmapped.isEmpty()) return@withContext 0
+
+    val installedMappings = dao.getAllAppMappingsSnapshot()
+    val installedAppPkgs = installedMappings.map { it.packageName }.toSet()
+    val labelToPkg = HashMap<String, String>()
+    val simpleNameToPkg = HashMap<String, String>()
+    for (m in installedMappings) {
+      val cleanLabel = m.appLabel.lowercase(Locale.ROOT).trim()
+      if (cleanLabel.isNotBlank()) labelToPkg[cleanLabel] = m.packageName
+      val cleanSimple = m.packageName.substringAfterLast('.').lowercase(Locale.ROOT)
+      if (cleanSimple.isNotBlank()) simpleNameToPkg[cleanSimple] = m.packageName
+    }
+
+    val otherPacks = dao.getAllManagedPacks().filter { it.packId != packId }
+    val sha256ToPkgs = HashMap<String, MutableSet<String>>()
+    val nameToPkgs = HashMap<String, MutableSet<String>>()
+    for (op in otherPacks) {
+      for (oi in dao.getIconsForPack(op.packId)) {
+        val pkgs = runCatching { json.decodeFromString<List<String>>(oi.mappedPackagesJson) }.getOrDefault(emptyList())
+        if (pkgs.isNotEmpty()) {
+          if (oi.sha256.isNotEmpty()) sha256ToPkgs.getOrPut(oi.sha256) { mutableSetOf() }.addAll(pkgs)
+          nameToPkgs.getOrPut(oi.drawableName.lowercase(Locale.ROOT)) { mutableSetOf() }.addAll(pkgs)
+        }
+      }
+    }
+
+    val updated = mutableListOf<ManagedPackIconEntity>()
+    for (icon in unmapped) {
+      val candidates = mutableSetOf<String>()
+      if (icon.sha256.isNotEmpty()) {
+        sha256ToPkgs[icon.sha256]?.let { candidates.addAll(it) }
+      }
+      nameToPkgs[icon.drawableName.lowercase(Locale.ROOT)]?.let { candidates.addAll(it) }
+      labelToPkg[icon.title.lowercase(Locale.ROOT).trim()]?.let { candidates.add(it) }
+      val norm = icon.drawableName.lowercase(Locale.ROOT)
+      val dotted = norm.replace('_', '.')
+      if (installedAppPkgs.contains(dotted)) {
+        candidates.add(dotted)
+      } else {
+        simpleNameToPkg[norm]?.let { candidates.add(it) }
+      }
+
+      if (candidates.isNotEmpty()) {
+        updated += icon.copy(mappedPackagesJson = json.encodeToString(candidates.toList()))
+      }
+    }
+
+    if (updated.isNotEmpty()) {
+      dao.upsertManagedIcons(updated)
+      _catalogVersionFlow.update { it + 1 }
+      syncAndAutoAdaptApps(forceResetAuto = false)
+    }
+    updated.size
+  }
+
+  suspend fun diagnoseUnmappedIcons(packId: String? = null): List<UnmappedIconDiagnosticItem> = withContext(Dispatchers.Default) {
+    val allPacks = dao.getAllManagedPacks()
+    val targetPacks = if (packId != null && !packId.startsWith("installed:")) {
+      allPacks.filter { it.packId == packId }
+    } else {
+      allPacks.filter { it.isEnabled }
+    }
+
+    val unmappedInputs = mutableListOf<UnmappedIconDiagnosticsEngine.UnmappedInputIcon>()
+    val sha256ToPkgs = HashMap<String, MutableSet<String>>()
+    val otherPackDrawableToPkgs = HashMap<String, MutableSet<String>>()
+
+    for (p in allPacks) {
+      val packIcons = dao.getIconsForPack(p.packId)
+      val isTarget = targetPacks.any { it.packId == p.packId }
+      for (icon in packIcons) {
+        val pkgs = runCatching { json.decodeFromString<List<String>>(icon.mappedPackagesJson) }
+          .getOrDefault(emptyList())
+        if (pkgs.isNotEmpty()) {
+          if (icon.sha256.isNotEmpty()) {
+            sha256ToPkgs.getOrPut(icon.sha256) { mutableSetOf() }.addAll(pkgs)
+          }
+          otherPackDrawableToPkgs.getOrPut(icon.drawableName.lowercase(Locale.ROOT)) { mutableSetOf() }.addAll(pkgs)
+        } else if (isTarget) {
+          unmappedInputs += UnmappedIconDiagnosticsEngine.UnmappedInputIcon(
+            entryId = icon.entryId,
+            packId = p.packId,
+            packName = p.name,
+            packPackageName = p.packageName,
+            drawableName = icon.drawableName,
+            title = icon.title,
+            imagePath = icon.imagePath,
+            sha256 = icon.sha256,
+          )
+        }
+      }
+    }
+
+    if (unmappedInputs.isEmpty()) return@withContext emptyList()
+
+    val installedDrawableToPkgs = HashMap<String, MutableSet<String>>()
+    for (snap in installedPackSnapshotsFlow.value) {
+      for (entry in snap.filterEntries) {
+        val dKey = entry.drawableName.lowercase(Locale.ROOT)
+        if (dKey.isNotBlank() && entry.targetPackage.isNotBlank()) {
+          installedDrawableToPkgs.getOrPut(dKey) { mutableSetOf() }.add(entry.targetPackage)
+        }
+      }
+    }
+
+    val installedApps = dao.getAllAppMappingsSnapshot().map { m ->
+      UnmappedIconDiagnosticsEngine.InstalledAppRef(
+        packageName = m.packageName,
+        appLabel = m.appLabel,
+        pinyinKey = m.pinyinKey,
+      )
+    }
+
+    UnmappedIconDiagnosticsEngine.diagnose(
+      unmappedIcons = unmappedInputs,
+      installedApps = installedApps,
+      sha256ToPkgs = sha256ToPkgs,
+      installedDrawableToPkgs = installedDrawableToPkgs,
+      otherPackDrawableToPkgs = otherPackDrawableToPkgs,
+    )
+  }
+
+  suspend fun applyDiagnosticBindings(
+    bindings: List<Triple<String, String, String>>, // (entryId, packId, targetPackageName)
+  ): Int = withContext(Dispatchers.IO) {
+    if (bindings.isEmpty()) return@withContext 0
+    val byPack = bindings.groupBy { it.second }
+    val updatedEntities = mutableListOf<ManagedPackIconEntity>()
+
+    for ((packId, list) in byPack) {
+      val iconMap = dao.getIconsForPack(packId).associateBy { it.entryId }
+      for ((entryId, _, targetPkgRaw) in list) {
+        val cleanPkg = targetPkgRaw.trim()
+        if (cleanPkg.isEmpty()) continue
+        val target = iconMap[entryId] ?: continue
+        val existingPkgs = runCatching { json.decodeFromString<List<String>>(target.mappedPackagesJson) }
+          .getOrDefault(emptyList()).toMutableList()
+        if (!existingPkgs.contains(cleanPkg)) {
+          existingPkgs.add(0, cleanPkg)
+        }
+        updatedEntities += target.copy(mappedPackagesJson = json.encodeToString(existingPkgs))
+      }
+    }
+
+    if (updatedEntities.isNotEmpty()) {
+      updatedEntities.chunked(500).forEach { dao.upsertManagedIcons(it) }
+      _catalogVersionFlow.update { it + 1 }
+      syncAndAutoAdaptApps(forceResetAuto = false)
+    }
+    updatedEntities.size
+  }
+
+  suspend fun deleteDiagnosticEntries(
+    entries: List<Pair<String, String>>, // (entryId, packId)
+  ): Int = withContext(Dispatchers.IO) {
+    if (entries.isEmpty()) return@withContext 0
+    val byPack = entries.groupBy({ it.second }, { it.first })
+    var deletedTotal = 0
+    val now = System.currentTimeMillis()
+
+    for ((packId, entryIds) in byPack) {
+      val idSet = entryIds.toSet()
+      val icons = dao.getIconsForPack(packId)
+      val toDelete = icons.filter { idSet.contains(it.entryId) }
+      if (toDelete.isEmpty()) continue
+
+      for (icon in toDelete) {
+        icon.imagePath?.let { path -> runCatching { File(context.filesDir, path).delete() } }
+      }
+      toDelete.map { it.entryId }.chunked(500).forEach { dao.deleteIconEntries(it) }
+      deletedTotal += toDelete.size
+
+      val pack = dao.getManagedPack(packId)
+      if (pack != null) {
+        val remaining = dao.getIconsForPack(packId).size
+        dao.upsertManagedPack(pack.copy(iconCount = remaining, updatedAtMillis = now))
+      }
+    }
+
+    if (deletedTotal > 0) {
+      _catalogVersionFlow.update { it + 1 }
+      syncAndAutoAdaptApps(forceResetAuto = false)
+    }
+    deletedTotal
   }
 
   fun observeIconsForPack(packId: String): Flow<List<ManagedPackIconEntity>> = dao.observeIconsForPack(packId)

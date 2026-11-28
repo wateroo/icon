@@ -86,5 +86,8 @@ interface CraftDao {
 
   @Query("DELETE FROM managed_pack_icons WHERE entryId = :entryId")
   suspend fun deleteIconEntry(entryId: String)
+
+  @Query("DELETE FROM managed_pack_icons WHERE entryId IN (:entryIds)")
+  suspend fun deleteIconEntries(entryIds: List<String>)
 }
 
