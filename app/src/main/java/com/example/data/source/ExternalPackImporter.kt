@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
+import android.provider.DocumentsContract
 import com.example.domain.engine.CraftRenderEngine
 import com.example.domain.engine.VectorParser
 import com.example.domain.engine.apk.BinaryXmlDecoder
@@ -251,6 +252,219 @@ object ExternalPackImporter {
       }
     } finally {
       runCatching { tempFile.delete() }
+    }
+  }
+
+  suspend fun importPacksFromFolderUri(context: Context, treeUri: Uri): Result<List<ImportedPackResult>> = withContext(Dispatchers.IO) {
+    runCatching {
+      val cr = context.contentResolver
+      val rootDocId = if (DocumentsContract.isDocumentUri(context, treeUri)) {
+        DocumentsContract.getDocumentId(treeUri)
+      } else {
+        DocumentsContract.getTreeDocumentId(treeUri)
+      }
+
+      val rootDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
+      val folderName = queryDisplayName(context, treeUri)
+        ?: runCatching {
+          cr.query(rootDocUri, arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) c.getString(0) else null
+          }
+        }.getOrNull()
+        ?: "导入图标文件夹"
+
+      val archives = mutableListOf<Pair<String, Uri>>() // (displayName, uri)
+      val looseImages = mutableListOf<Pair<String, Uri>>() // (name, uri)
+      var appFilterBytes: ByteArray? = null
+
+      fun traverse(docId: String, depth: Int) {
+        if (depth > 6) return
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId)
+        val projection = arrayOf(
+          DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+          DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+          DocumentsContract.Document.COLUMN_MIME_TYPE,
+        )
+        runCatching {
+          cr.query(childrenUri, projection, null, null, null)?.use { cursor ->
+            val idCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+            val nameCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+            val mimeCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
+            while (cursor.moveToNext()) {
+              val childId = cursor.getString(idCol)
+              val name = cursor.getString(nameCol) ?: ""
+              val mime = cursor.getString(mimeCol) ?: ""
+              val lower = name.lowercase(Locale.ROOT)
+
+              if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                traverse(childId, depth + 1)
+              } else {
+                val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
+                when {
+                  lower.endsWith(".apk") || lower.endsWith(".zip") -> {
+                    archives.add(name to docUri)
+                  }
+                  isAppFilterPath(lower) -> {
+                    if (appFilterBytes == null) {
+                      appFilterBytes = runCatching { cr.openInputStream(docUri)?.use { it.readBytes() } }.getOrNull()
+                    }
+                  }
+                  lower.endsWith(".png") || lower.endsWith(".webp") || lower.endsWith(".jpg") ||
+                    lower.endsWith(".jpeg") || lower.endsWith(".svg") || lower.endsWith(".xml") -> {
+                    if (!lower.endsWith(".9.png") && !isLikelySystemOrHelperDrawable(name.substringBeforeLast('.'))) {
+                      looseImages.add(name to docUri)
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      traverse(rootDocId, 0)
+
+      val results = mutableListOf<ImportedPackResult>()
+
+      // 1. Process all discovered APK/ZIP archives
+      for ((_, archiveUri) in archives) {
+        val packResult = runCatching { importPackFromUri(context, archiveUri).getOrThrow() }.getOrNull()
+        if (packResult != null) {
+          results.add(packResult)
+        }
+      }
+
+      // 2. If loose image files are present, package them into an imported icon pack
+      if (looseImages.isNotEmpty()) {
+        val packId = "pack_ext_${UUID.randomUUID().toString().take(8)}"
+        val vaultDir = File(context.filesDir, "managed_packs/$packId").apply { mkdirs() }
+        val finalName = folderName.trim().ifEmpty { "散装图标文件夹" }
+        val finalPkg = "com.crafticon.ext.${finalName.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9]"), "").ifEmpty { "folder" }}".take(42)
+
+        val appFilterMappings = LinkedHashMap<String, MutableList<String>>()
+        if (appFilterBytes != null) {
+          val pairs = BinaryXmlDecoder.parseAppFilter(appFilterBytes!!)
+          for ((component, drawable) in pairs) {
+            val targetPkg = extractTargetPackage(component)
+            if (targetPkg.isNotEmpty()) {
+              val cleanDrawable = stripDrawableRef(drawable).lowercase(Locale.ROOT)
+              if (cleanDrawable.isNotEmpty()) {
+                appFilterMappings.getOrPut(cleanDrawable) { mutableListOf() }.let { list ->
+                  if (!list.contains(targetPkg)) list.add(targetPkg)
+                }
+              }
+            }
+          }
+        }
+
+        val entries = mutableListOf<ImportedIconEntry>()
+        val seenStems = HashSet<String>()
+
+        for ((fileName, fileUri) in looseImages) {
+          val rawBytes = runCatching { cr.openInputStream(fileUri)?.use { it.readBytes() } }.getOrNull() ?: continue
+          val lowerName = fileName.lowercase(Locale.ROOT)
+          val stem = fileName.substringBeforeLast('.')
+          val cleanStem = stripDrawableRef(stem)
+          val stemLower = cleanStem.lowercase(Locale.ROOT)
+
+          var normalizedPng: ByteArray? = null
+          if (lowerName.endsWith(".svg")) {
+            val text = String(rawBytes, StandardCharsets.UTF_8)
+            val parsed = VectorParser.parse(text).getOrNull()
+            if (parsed != null) {
+              val bmp = CraftRenderEngine.renderIcon(
+                sizePx = 256,
+                recipe = CraftStyleRecipe(
+                  baseShape = BaseShape.FRAMELESS,
+                  foregroundScale = 0.88f,
+                  foregroundShadow = 0f,
+                  outerShadowStrength = 0f,
+                ),
+                foregroundVector = parsed,
+                bakeOuterShadow = false,
+              )
+              normalizedPng = ByteArrayOutputStream().use { out ->
+                bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+                bmp.recycle()
+                out.toByteArray()
+              }
+            }
+          } else if (lowerName.endsWith(".xml")) {
+            val parsed = if (BinaryXmlDecoder.isBinaryXml(rawBytes)) {
+              BinaryXmlDecoder.decodeVectorGraphic(rawBytes)
+            } else {
+              val text = String(rawBytes, StandardCharsets.UTF_8)
+              VectorParser.parse(text).getOrNull()
+            }
+            if (parsed != null) {
+              val bmp = CraftRenderEngine.renderIcon(
+                sizePx = 256,
+                recipe = CraftStyleRecipe(
+                  baseShape = BaseShape.FRAMELESS,
+                  foregroundScale = 0.88f,
+                  foregroundShadow = 0f,
+                  outerShadowStrength = 0f,
+                ),
+                foregroundVector = parsed,
+                bakeOuterShadow = false,
+              )
+              normalizedPng = ByteArrayOutputStream().use { out ->
+                bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+                bmp.recycle()
+                out.toByteArray()
+              }
+            }
+          } else {
+            normalizedPng = normalizeRasterToPng(rawBytes)
+          }
+
+          if (normalizedPng == null || normalizedPng.isEmpty()) continue
+
+          var safeFile = sanitizeFileStem(cleanStem)
+          var suffix = 1
+          while (!seenStems.add(safeFile)) {
+            safeFile = "${sanitizeFileStem(cleanStem)}_$suffix"
+            suffix++
+          }
+
+          val imgFile = File(vaultDir, "$safeFile.png")
+          imgFile.writeBytes(normalizedPng)
+          val sha = sha256Bytes(normalizedPng)
+
+          val targetPkgs = appFilterMappings[stemLower]?.toList() ?: buildList {
+            if (cleanStem.contains('.') && cleanStem.length >= 6 && !cleanStem.contains(' ')) {
+              add(cleanStem)
+            }
+          }
+
+          val display = cleanStem.replace('_', ' ').replace('.', ' ').replaceFirstChar { it.uppercase() }
+          entries += ImportedIconEntry(
+            entryId = "${packId}_$safeFile",
+            drawableName = safeFile,
+            safeFileName = "$safeFile.png",
+            title = display,
+            category = finalName,
+            mappedPackages = targetPkgs,
+            pngBytes = normalizedPng,
+            sha256 = sha,
+          )
+        }
+
+        if (entries.isNotEmpty()) {
+          results.add(
+            ImportedPackResult(
+              packId = packId,
+              name = finalName,
+              packageName = finalPkg,
+              iconCount = entries.size,
+              entries = entries,
+            ),
+          )
+        }
+      }
+
+      require(results.isNotEmpty()) { "该文件夹内未发现有效的 APK/ZIP 图标包或图标图像文件" }
+      results
     }
   }
 

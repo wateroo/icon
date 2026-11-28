@@ -171,6 +171,21 @@ class IconPackManagerViewModel(private val repository: CraftIconRepository) : Vi
     }
   }
 
+  fun importFolder(uri: Uri) {
+    viewModelScope.launch {
+      filterState.value = filterState.value.copy(isBusy = true)
+      val res = repository.importExternalFolder(uri)
+      filterState.value = filterState.value.copy(isBusy = false)
+      res.onSuccess { list ->
+        val totalIcons = list.sumOf { it.iconCount }
+        val names = list.joinToString("、") { it.name }
+        _events.emit("文件夹导入成功：共导入 ${list.size} 个图标包（$names），包含 $totalIcons 枚图标")
+      }.onFailure {
+        _events.emit("文件夹导入失败：${it.message}")
+      }
+    }
+  }
+
   fun cloneInstalledPack(packPackageName: String) {
     viewModelScope.launch {
       filterState.value = filterState.value.copy(isBusy = true)
@@ -189,6 +204,9 @@ class IconPackManagerViewModel(private val repository: CraftIconRepository) : Vi
     mergedName: String,
     deduplicateByHash: Boolean,
     pruneUnmatched: Boolean,
+    disableSourcePacks: Boolean,
+    deleteSourcePacks: Boolean,
+    setAsPreferred: Boolean,
   ) {
     viewModelScope.launch {
       filterState.value = filterState.value.copy(isBusy = true)
@@ -197,10 +215,19 @@ class IconPackManagerViewModel(private val repository: CraftIconRepository) : Vi
         mergedName = mergedName,
         deduplicateByHash = deduplicateByHash,
         pruneUnmatched = pruneUnmatched,
+        disableSourcePacks = disableSourcePacks,
+        deleteSourcePacks = deleteSourcePacks,
+        setAsPreferred = setAsPreferred,
       )
       filterState.value = filterState.value.copy(isBusy = false)
       res.onSuccess {
-        _events.emit("整合成功：「${it.name}」共保留 ${it.iconCount} 枚图标")
+        val cleanUpNote = when {
+          deleteSourcePacks -> "，并已彻底移除被合并的源图标包"
+          disableSourcePacks -> "，并已自动关闭被合并源包的启用开关"
+          else -> ""
+        }
+        val prefNote = if (setAsPreferred) "，已自动设为首选图标包" else ""
+        _events.emit("整合成功：「${it.name}」共保留 ${it.iconCount} 枚图标$prefNote$cleanUpNote")
       }.onFailure {
         _events.emit("整合失败：${it.message}")
       }

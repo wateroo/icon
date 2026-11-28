@@ -122,6 +122,12 @@ fun IconPackManagerScreen(
     uri?.let { viewModel.importPack(it) }
   }
 
+  val folderPicker = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.OpenDocumentTree(),
+  ) { uri ->
+    uri?.let { viewModel.importFolder(it) }
+  }
+
   Box(
     modifier = modifier
       .fillMaxSize()
@@ -202,9 +208,15 @@ fun IconPackManagerScreen(
       ) {
         QuickActionCapsule(
           icon = Icons.Rounded.UploadFile,
-          label = "导入 APK/ZIP",
+          label = "导入文件",
           onClick = { packPicker.launch(arrayOf("application/vnd.android.package-archive", "application/zip", "application/octet-stream", "*/*")) },
           testTag = "action_import_pack",
+        )
+        QuickActionCapsule(
+          icon = Icons.Rounded.FolderOpen,
+          label = "导入文件夹",
+          onClick = { folderPicker.launch(null) },
+          testTag = "action_import_folder",
         )
         QuickActionCapsule(
           icon = Icons.Rounded.Merge,
@@ -362,8 +374,8 @@ fun IconPackManagerScreen(
     MergePacksDialog(
       allPacks = uiState.allPacks,
       onDismiss = { showMergeDialog = false },
-      onConfirmMerge = { ids, name, dedup, prune ->
-        viewModel.mergePacks(ids, name, dedup, prune)
+      onConfirmMerge = { ids, name, dedup, prune, disableSrc, deleteSrc, setPref ->
+        viewModel.mergePacks(ids, name, dedup, prune, disableSrc, deleteSrc, setPref)
         showMergeDialog = false
       },
     )
@@ -570,13 +582,24 @@ private fun ManagedPackCard(
 private fun MergePacksDialog(
   allPacks: List<ManagedIconPackSummary>,
   onDismiss: () -> Unit,
-  onConfirmMerge: (List<String>, String, Boolean, Boolean) -> Unit,
+  onConfirmMerge: (
+    selectedIds: List<String>,
+    mergedName: String,
+    dedupByHash: Boolean,
+    pruneUnmatched: Boolean,
+    disableSourcePacks: Boolean,
+    deleteSourcePacks: Boolean,
+    setAsPreferred: Boolean,
+  ) -> Unit,
 ) {
   val palette = LocalCraftPalette.current
   val selectedOrder = remember { mutableStateListOf<String>() }
   var mergedName by remember { mutableStateOf("匠心整合图标包") }
   var dedupByHash by remember { mutableStateOf(true) }
   var pruneUnmatched by remember { mutableStateOf(false) }
+  var setAsPreferred by remember { mutableStateOf(true) }
+  var disableSourcePacks by remember { mutableStateOf(true) }
+  var deleteSourcePacks by remember { mutableStateOf(false) }
 
   AlertDialog(
     onDismissRequest = onDismiss,
@@ -599,7 +622,7 @@ private fun MergePacksDialog(
         if (allPacks.size < 2) {
           Text("至少需要 2 个图标包（可先导入 APK 或保留已安装图标包）", color = palette.accent, style = MaterialTheme.typography.bodySmall)
         } else {
-          LazyColumn(modifier = Modifier.height(190.dp)) {
+          LazyColumn(modifier = Modifier.height(180.dp)) {
             items(allPacks, key = { it.packId }) { p ->
               val idx = selectedOrder.indexOf(p.packId)
               val checked = idx >= 0
@@ -662,19 +685,86 @@ private fun MergePacksDialog(
           }
         }
 
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { dedupByHash = !dedupByHash }) {
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          modifier = Modifier.fillMaxWidth().clickable { setAsPreferred = !setAsPreferred },
+        ) {
+          Checkbox(checked = setAsPreferred, onCheckedChange = { setAsPreferred = it })
+          Spacer(modifier = Modifier.width(4.dp))
+          Text("合并后自动设为首选图标包", style = MaterialTheme.typography.bodySmall, color = palette.textPrimary)
+        }
+
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          modifier = Modifier.fillMaxWidth().clickable {
+            if (!deleteSourcePacks) {
+              disableSourcePacks = !disableSourcePacks
+            }
+          },
+        ) {
+          Checkbox(
+            checked = disableSourcePacks || deleteSourcePacks,
+            onCheckedChange = { if (!deleteSourcePacks) disableSourcePacks = it },
+            enabled = !deleteSourcePacks,
+          )
+          Spacer(modifier = Modifier.width(4.dp))
+          Text(
+            "自动关闭被合并源包的启用开关",
+            style = MaterialTheme.typography.bodySmall,
+            color = if (!deleteSourcePacks) palette.textPrimary else palette.textTertiary,
+          )
+        }
+
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          modifier = Modifier.fillMaxWidth().clickable {
+            deleteSourcePacks = !deleteSourcePacks
+            if (deleteSourcePacks) disableSourcePacks = true
+          },
+        ) {
+          Checkbox(
+            checked = deleteSourcePacks,
+            onCheckedChange = {
+              deleteSourcePacks = it
+              if (it) disableSourcePacks = true
+            },
+          )
+          Spacer(modifier = Modifier.width(4.dp))
+          Text("彻底移除被合并的源图标包 (本地导入包)", style = MaterialTheme.typography.bodySmall, color = palette.accent)
+        }
+
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          modifier = Modifier.fillMaxWidth().clickable { dedupByHash = !dedupByHash },
+        ) {
           Checkbox(checked = dedupByHash, onCheckedChange = { dedupByHash = it })
+          Spacer(modifier = Modifier.width(4.dp))
           Text("按图片 SHA-256 自动去除重复图标", style = MaterialTheme.typography.bodySmall)
         }
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { pruneUnmatched = !pruneUnmatched }) {
+
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          modifier = Modifier.fillMaxWidth().clickable { pruneUnmatched = !pruneUnmatched },
+        ) {
           Checkbox(checked = pruneUnmatched, onCheckedChange = { pruneUnmatched = it })
+          Spacer(modifier = Modifier.width(4.dp))
           Text("按本机已安装应用精简未匹配图标", style = MaterialTheme.typography.bodySmall)
         }
       }
     },
     confirmButton = {
       Button(
-        onClick = { onConfirmMerge(selectedOrder.toList(), mergedName, dedupByHash, pruneUnmatched) },
+        onClick = {
+          onConfirmMerge(
+            selectedOrder.toList(),
+            mergedName,
+            dedupByHash,
+            pruneUnmatched,
+            disableSourcePacks,
+            deleteSourcePacks,
+            setAsPreferred,
+          )
+        },
         enabled = selectedOrder.size >= 2,
         colors = ButtonDefaults.buttonColors(containerColor = palette.accent),
       ) {

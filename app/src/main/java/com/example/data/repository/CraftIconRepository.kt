@@ -1419,6 +1419,45 @@ class CraftIconRepository(
     }
   }
 
+  suspend fun importExternalFolder(treeUri: Uri): Result<List<ImportedPackResult>> = withContext(Dispatchers.IO) {
+    runCatching {
+      val packResults = ExternalPackImporter.importPacksFromFolderUri(context, treeUri).getOrThrow()
+      val now = System.currentTimeMillis()
+      for (res in packResults) {
+        dao.upsertManagedPack(
+          ManagedPackEntity(
+            packId = res.packId,
+            name = res.name,
+            packageName = res.packageName,
+            sourceType = "IMPORTED_FOLDER",
+            iconCount = res.iconCount,
+            isEnabled = true,
+            isPreferred = false,
+            createdAtMillis = now,
+            updatedAtMillis = now,
+          ),
+        )
+        val iconEntities = res.entries.map { e ->
+          ManagedPackIconEntity(
+            entryId = e.entryId,
+            packId = res.packId,
+            drawableName = e.drawableName,
+            title = e.title,
+            category = res.name,
+            mappedPackagesJson = json.encodeToString(e.mappedPackages),
+            imagePath = "managed_packs/${res.packId}/${e.safeFileName}",
+            sha256 = e.sha256,
+            isVector = false,
+          )
+        }
+        dao.upsertManagedIcons(iconEntities)
+      }
+      _catalogVersionFlow.update { it + 1 }
+      syncAndAutoAdaptApps(forceResetAuto = false)
+      packResults
+    }
+  }
+
   suspend fun cloneInstalledPackToManaged(packPackageName: String): Result<ManagedPackEntity> = withContext(Dispatchers.IO) {
     runCatching {
       val packs = scanner.scanInstalledIconPacks()
@@ -1481,6 +1520,9 @@ class CraftIconRepository(
     mergedName: String,
     deduplicateByHash: Boolean = true,
     pruneUnmatched: Boolean = false,
+    disableSourcePacks: Boolean = true,
+    deleteSourcePacks: Boolean = false,
+    setAsPreferred: Boolean = true,
   ): Result<ManagedPackEntity> = withContext(Dispatchers.IO) {
     runCatching {
       require(selectedPackIds.size >= 2) { "请至少选择 2 个图标包进行优先级合并" }
@@ -1557,14 +1599,61 @@ class CraftIconRepository(
         sourceType = "MERGED_PACK",
         iconCount = mergedIcons.size,
         isEnabled = true,
-        isPreferred = false,
+        isPreferred = setAsPreferred,
         createdAtMillis = now,
         updatedAtMillis = now,
       )
       dao.upsertManagedPack(entity)
       dao.upsertManagedIcons(mergedIcons)
+
+      if (deleteSourcePacks) {
+        for (id in selectedPackIds) {
+          if (id.startsWith("installed:")) {
+            val pkg = id.removePrefix("installed:")
+            settings.setInstalledPackDisabled(pkg, true)
+          } else {
+            dao.deleteIconsForPack(id)
+            dao.deleteManagedPack(id)
+            runCatching { File(context.filesDir, "managed_packs/$id").deleteRecursively() }
+          }
+        }
+      } else if (disableSourcePacks) {
+        for (id in selectedPackIds) {
+          if (id.startsWith("installed:")) {
+            val pkg = id.removePrefix("installed:")
+            settings.setInstalledPackDisabled(pkg, true)
+          } else {
+            val p = dao.getManagedPack(id)
+            if (p != null) {
+              dao.upsertManagedPack(p.copy(isEnabled = false, isPreferred = false, updatedAtMillis = now))
+            }
+          }
+        }
+      }
+
+      if (setAsPreferred) {
+        settings.setPreferredIconSourcePack(entity.packageName)
+        val currentProj = activeProjectFlow.first()
+        dao.upsertProject(
+          currentProj.copy(
+            preferredPackSource = entity.packageName,
+            updatedAtMillis = now,
+          ).toEntity(),
+        )
+        val all = dao.getAllManagedPacks()
+        for (p in all) {
+          val isPref = (p.packId == newPackId)
+          if (p.isPreferred != isPref) {
+            dao.upsertManagedPack(p.copy(isPreferred = isPref, updatedAtMillis = now))
+          }
+        }
+      }
+
       _catalogVersionFlow.update { it + 1 }
-      syncAndAutoAdaptApps(forceResetAuto = false)
+      syncAndAutoAdaptApps(
+        forceResetAuto = setAsPreferred,
+        preferredPackPackage = if (setAsPreferred) entity.packageName else null,
+      )
       entity
     }
   }
