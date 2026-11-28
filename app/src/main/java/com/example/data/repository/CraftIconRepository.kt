@@ -159,10 +159,7 @@ class CraftIconRepository(
       val initial = IconPackProject()
       dao.upsertProject(initial.toEntity())
     }
-    refreshInstalledPacksSnapshot()
-    if (dao.getAllAppMappingsSnapshot().isEmpty()) {
-      syncAndAutoAdaptApps(forceResetAuto = false)
-    }
+    syncAndAutoAdaptApps(forceResetAuto = false)
   }
 
   suspend fun refreshInstalledPacksSnapshot(): List<InstalledIconPackInfo> = withContext(Dispatchers.IO) {
@@ -203,8 +200,10 @@ class CraftIconRepository(
 
     // 2. Collect mappings from enabled local imported / cloned / merged packs in Room
     val enabledManagedPacks = dao.getAllManagedPacks().filter { it.isEnabled }
+    val preferredManagedPackId = enabledManagedPacks.firstOrNull { it.isPreferred }?.packId
     val importedMatchesByPackage = HashMap<String, MutableList<ImportedPackMatchEntry>>()
     val unmappedImportedIconsByNormalizedKey = HashMap<String, MutableList<ImportedPackMatchEntry>>()
+    val hashDrawableRegex = Regex("^icon[0-9a-f]{6,}$")
 
     for (pack in enabledManagedPacks) {
       val icons = dao.getIconsForPack(pack.packId)
@@ -247,6 +246,8 @@ class CraftIconRepository(
         runCatching { json.decodeFromString<List<IconStyleCandidate>>(it) }.getOrNull()
       }.orEmpty()
 
+      val installedMatchesForApp = packMatchesByPackage[app.packageName].orEmpty()
+
       // Collect fallback matches for packs that had no appfilter.xml
       val pkgLower = app.packageName.lowercase(Locale.ROOT)
       val pkgTail = pkgLower.substringAfterLast('.')
@@ -257,6 +258,13 @@ class CraftIconRepository(
           unmappedImportedIconsByNormalizedKey[pkgTail]?.let(::addAll)
         }
         unmappedImportedIconsByNormalizedKey["title:${app.label.lowercase(Locale.ROOT).trim()}"]?.let(::addAll)
+        // Cross-match unique content-hash drawable names (e.g. icon650a3ba8) from installed pack mappings
+        for (instMatch in installedMatchesForApp) {
+          val dLower = instMatch.drawableName.lowercase(Locale.ROOT)
+          if (hashDrawableRegex.matches(dLower)) {
+            unmappedImportedIconsByNormalizedKey[dLower]?.let(::addAll)
+          }
+        }
       }
       val importedEntries = (importedMatchesByPackage[app.packageName].orEmpty() + fallbackImported)
         .distinctBy { "${it.pack.packId}:${it.icon.drawableName}" }
@@ -275,7 +283,7 @@ class CraftIconRepository(
 
       val candidates = buildCandidatesForApp(
         app = app,
-        packEntries = packMatchesByPackage[app.packageName].orEmpty(),
+        packEntries = installedMatchesForApp,
         importedEntries = importedEntries,
         existingCustomCandidates = customToPreserve,
       )
@@ -289,10 +297,12 @@ class CraftIconRepository(
         continue
       }
 
-      val preferredCandidate = if (!targetPack.isNullOrBlank()) {
-        candidates.firstOrNull { it.packPackageName == targetPack }
-      } else {
-        null
+      val preferredCandidate = when {
+        preferredManagedPackId != null ->
+          candidates.firstOrNull { it.candidateId.startsWith("imp_${preferredManagedPackId}_") }
+            ?: if (!targetPack.isNullOrBlank()) candidates.firstOrNull { it.packPackageName == targetPack } else null
+        !targetPack.isNullOrBlank() -> candidates.firstOrNull { it.packPackageName == targetPack }
+        else -> null
       }
 
       val selectedId = when {
@@ -339,9 +349,9 @@ class CraftIconRepository(
     )
 
     // 2. Matched entries from enabled imported / cloned / merged packs
-    importedEntries.sortedByDescending { it.pack.isPreferred }.forEachIndexed { idx, match ->
+    importedEntries.sortedByDescending { it.pack.isPreferred }.forEach { match ->
       list += IconStyleCandidate(
-        candidateId = "imp_${match.pack.packId}_${match.icon.drawableName}_$idx",
+        candidateId = "imp_${match.pack.packId}_${match.icon.drawableName}",
         title = "${app.label} · ${match.icon.drawableName}",
         sourceType = IconSourceType.IMPORTED_PACK,
         sourceRef = "${match.pack.name}/${match.icon.drawableName}",
@@ -353,9 +363,9 @@ class CraftIconRepository(
     }
 
     // 3. Matched entries from installed third-party icon packs
-    packEntries.distinctBy { "${it.packPackageName}:${it.drawableName}" }.forEachIndexed { idx, entry ->
+    packEntries.distinctBy { "${it.packPackageName}:${it.drawableName}" }.forEach { entry ->
       list += IconStyleCandidate(
-        candidateId = "pack_${entry.packPackageName}_${entry.drawableName}_$idx",
+        candidateId = "pack_${entry.packPackageName}_${entry.drawableName}",
         title = app.label,
         sourceType = IconSourceType.INSTALLED_PACK,
         sourceRef = "${entry.packPackageName}/${entry.drawableName}",
@@ -703,6 +713,7 @@ class CraftIconRepository(
 
   suspend fun loadAllPackCatalogIcons(): List<CatalogIconItem> = withContext(Dispatchers.IO) {
     val result = mutableListOf<CatalogIconItem>()
+    val appLabelsByPkg = dao.getAllAppMappingsSnapshot().associate { it.packageName to it.appLabel }
 
     // 1. Enabled imported / cloned / merged packs from Room
     val managedPacks = dao.getAllManagedPacks().filter { it.isEnabled }
@@ -711,11 +722,14 @@ class CraftIconRepository(
       for (icon in icons) {
         val mapped = runCatching { json.decodeFromString<List<String>>(icon.mappedPackagesJson) }
           .getOrDefault(emptyList())
+        val matchedLabels = mapped.mapNotNull { appLabelsByPkg[it] }.joinToString(" ")
+        val searchLabel = listOf(icon.title, pack.name, matchedLabels).filter { it.isNotBlank() }.joinToString(" ")
+        val searchPkg = (listOf(icon.drawableName) + mapped).joinToString(" ")
         result += CatalogIconItem(
           id = "impcat_${icon.entryId}",
           name = icon.title,
           category = pack.name,
-          pinyinKey = PinyinSearchUtil.buildSearchKey("${icon.title} ${pack.name}", icon.drawableName),
+          pinyinKey = PinyinSearchUtil.buildSearchKey(searchLabel, searchPkg),
           sourceType = IconSourceType.IMPORTED_PACK,
           sourceRef = "${pack.name}/${icon.drawableName}",
           packPackageName = pack.packageName,
@@ -732,7 +746,19 @@ class CraftIconRepository(
     val installedPacks = scanner.scanInstalledIconPacks()
       .filter { !prefs.disabledInstalledPacks.contains(it.packageName) }
     for (pack in installedPacks) {
-      result += scanner.loadPackCatalogIcons(pack.packageName, pack.label)
+      val rawItems = scanner.loadPackCatalogIcons(pack.packageName, pack.label)
+      for (item in rawItems) {
+        val matchedLabels = item.mappedPackages.mapNotNull { appLabelsByPkg[it] }.joinToString(" ")
+        if (matchedLabels.isNotBlank() || item.mappedPackages.isNotEmpty()) {
+          val extraKey = PinyinSearchUtil.buildSearchKey(
+            "${item.name} ${pack.label} $matchedLabels",
+            "${item.drawableName.orEmpty()} ${item.mappedPackages.joinToString(" ")}",
+          )
+          result += item.copy(pinyinKey = extraKey)
+        } else {
+          result += item
+        }
+      }
     }
     result
   }

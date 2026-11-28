@@ -128,4 +128,30 @@ class ExampleUnitTest {
     val decoded = BinaryXmlDecoder.parseAppFilter(buf)
     assertEquals(listOf("ComponentInfo{com.demo.app/.Main}" to "demo_icon"), decoded)
   }
+
+  @Test
+  fun externalPackImporter_stripDrawableRefPreservesDottedNames() {
+    assertEquals("com.tencent.mm", ExternalPackImporter.stripDrawableRef("@drawable/com.tencent.mm"))
+    assertEquals("ic_app.v2", ExternalPackImporter.stripDrawableRef("res/drawable-xxhdpi/ic_app.v2.png"))
+    assertEquals("wechat", ExternalPackImporter.stripDrawableRef("wechat.webp"))
+    assertEquals("alipay_nine", ExternalPackImporter.stripDrawableRef("alipay_nine.9.png"))
+  }
+
+  @Test
+  fun binaryXmlDecoder_decodesPlainVectorXml() {
+    val vectorXml = """
+      <vector xmlns:android="http://schemas.android.com/apk/res/android"
+          android:viewportWidth="48"
+          android:viewportHeight="48">
+          <path android:fillColor="#FF112233" android:pathData="M4,4 L44,44 Z" />
+      </vector>
+    """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+
+    val parsed = BinaryXmlDecoder.decodeVectorGraphic(vectorXml)
+    assertEquals(48f, parsed?.viewportWidth)
+    assertEquals(48f, parsed?.viewportHeight)
+    assertEquals(1, parsed?.paths?.size)
+    assertEquals("M4,4 L44,44 Z", parsed?.paths?.first()?.pathData)
+    assertEquals(0xFF112233L, parsed?.paths?.first()?.fillColorArgb)
+  }
 }

@@ -1,5 +1,7 @@
 package com.example.domain.engine.apk
 
+import com.example.domain.model.ParsedVectorGraphic
+import com.example.domain.model.VectorPathElement
 import java.io.ByteArrayInputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -21,14 +23,28 @@ object BinaryXmlDecoder {
 
   private const val TYPE_REFERENCE = 0x01
   private const val TYPE_STRING = 0x03
+  private const val TYPE_FLOAT = 0x04
   private const val TYPE_INT_DEC = 0x10
   private const val TYPE_INT_HEX = 0x11
   private const val TYPE_INT_BOOLEAN = 0x12
+  private const val TYPE_INT_COLOR_ARGB8 = 0x1c
+  private const val TYPE_INT_COLOR_RGB8 = 0x1d
+  private const val TYPE_INT_COLOR_ARGB4 = 0x1e
+  private const val TYPE_INT_COLOR_RGB4 = 0x1f
 
   private val KNOWN_ANDROID_ATTR_IDS = mapOf(
     0x01010001 to "label",
     0x01010002 to "icon",
     0x01010003 to "name",
+    0x01010402 to "viewportWidth",
+    0x01010403 to "viewportHeight",
+    0x01010404 to "fillColor",
+    0x01010405 to "pathData",
+    0x01010406 to "strokeColor",
+    0x01010407 to "strokeWidth",
+    0x0101046f to "fillAlpha",
+    0x010104cb to "strokeAlpha",
+    0x0101051e to "fillType",
   )
 
   data class DecodedElement(
@@ -97,6 +113,50 @@ object BinaryXmlDecoder {
     return packageName to appLabel
   }
 
+  fun decodeVectorGraphic(bytes: ByteArray): ParsedVectorGraphic? {
+    val elements = decodeElements(bytes)
+    if (elements.none { it.tag.equals("vector", ignoreCase = true) }) return null
+    var vw = 24f
+    var vh = 24f
+    val paths = mutableListOf<VectorPathElement>()
+    for (el in elements) {
+      when {
+        el.tag.equals("vector", ignoreCase = true) -> {
+          vw = el.attributes["viewportWidth"]?.toFloatOrNull()?.takeIf { it > 0f } ?: 24f
+          vh = el.attributes["viewportHeight"]?.toFloatOrNull()?.takeIf { it > 0f } ?: 24f
+        }
+        el.tag.equals("path", ignoreCase = true) -> {
+          val d = el.attributes["pathData"]?.trim()
+          if (!d.isNullOrEmpty()) {
+            val fill = parseHexColorOrNull(el.attributes["fillColor"])
+            val stroke = parseHexColorOrNull(el.attributes["strokeColor"])
+            val strokeW = el.attributes["strokeWidth"]?.toFloatOrNull() ?: 0f
+            val alpha = el.attributes["fillAlpha"]?.toFloatOrNull()?.coerceIn(0f, 1f) ?: 1f
+            paths += VectorPathElement(
+              pathData = d,
+              fillColorArgb = fill,
+              strokeColorArgb = stroke,
+              strokeWidth = strokeW,
+              fillAlpha = alpha,
+            )
+          }
+        }
+      }
+    }
+    return if (paths.isNotEmpty()) ParsedVectorGraphic(viewportWidth = vw, viewportHeight = vh, paths = paths) else null
+  }
+
+  private fun parseHexColorOrNull(raw: String?): Long? {
+    val s = raw?.trim() ?: return null
+    if (!s.startsWith("#")) return null
+    val hex = s.removePrefix("#")
+    return when (hex.length) {
+      6 -> hex.toLongOrNull(16)?.let { 0xFF000000L or it }
+      8 -> hex.toLongOrNull(16)
+      else -> null
+    }
+  }
+
   private fun decodeBinaryElements(bytes: ByteArray): List<DecodedElement> {
     val result = mutableListOf<DecodedElement>()
     runCatching {
@@ -155,6 +215,10 @@ object BinaryXmlDecoder {
                 val attrVal = when {
                   rawValueIdx >= 0 -> strings.getOrNull(rawValueIdx)
                   dataType == TYPE_STRING -> strings.getOrNull(data)
+                  dataType == TYPE_FLOAT -> java.lang.Float.intBitsToFloat(data).toString()
+                  dataType == TYPE_INT_COLOR_ARGB8 || dataType == TYPE_INT_COLOR_RGB8 ||
+                    dataType == TYPE_INT_COLOR_ARGB4 || dataType == TYPE_INT_COLOR_RGB4 ->
+                    String.format("#%08X", data)
                   dataType == TYPE_REFERENCE -> "@${Integer.toHexString(data)}"
                   dataType == TYPE_INT_DEC -> data.toString()
                   dataType == TYPE_INT_HEX -> "0x${Integer.toHexString(data)}"

@@ -117,9 +117,12 @@ object ExternalPackImporter {
                 for ((component, drawable) in pairs) {
                   val targetPkg = extractTargetPackage(component)
                   if (targetPkg.isNotEmpty()) {
-                    val cleanDrawable = drawable.substringAfterLast('/').substringBeforeLast('.')
-                    appFilterMappings.getOrPut(cleanDrawable) { mutableListOf() }.let { list ->
-                      if (!list.contains(targetPkg)) list.add(targetPkg)
+                    val cleanDrawable = stripDrawableRef(drawable)
+                    val key = cleanDrawable.lowercase(Locale.ROOT)
+                    if (key.isNotEmpty()) {
+                      appFilterMappings.getOrPut(key) { mutableListOf() }.let { list ->
+                        if (!list.contains(targetPkg)) list.add(targetPkg)
+                      }
                     }
                   }
                 }
@@ -127,26 +130,29 @@ object ExternalPackImporter {
               isDrawableXmlPath(lower) -> {
                 val bytes = zip.getInputStream(ze).use { it.readBytes() }
                 for (d in BinaryXmlDecoder.parseDrawableNames(bytes)) {
-                  drawableXmlNames += d.substringAfterLast('/').substringBeforeLast('.')
+                  val key = stripDrawableRef(d).lowercase(Locale.ROOT)
+                  if (key.isNotEmpty()) drawableXmlNames += key
                 }
               }
               isDrawableRasterAsset(lower) -> {
                 val baseName = File(entryPath).nameWithoutExtension
-                if (baseName.isNotBlank()) {
+                val key = baseName.lowercase(Locale.ROOT)
+                if (key.isNotBlank()) {
                   val prio = densityPriority(lower)
-                  val prev = bestRasterCandidate[baseName]
+                  val prev = bestRasterCandidate[key]
                   if (prev == null || prio > prev.first) {
-                    bestRasterCandidate[baseName] = prio to ze
+                    bestRasterCandidate[key] = prio to ze
                   }
                 }
               }
               isDrawableVectorXml(lower) -> {
                 val baseName = File(entryPath).nameWithoutExtension
-                if (baseName.isNotBlank()) {
+                val key = baseName.lowercase(Locale.ROOT)
+                if (key.isNotBlank()) {
                   val prio = densityPriority(lower)
-                  val prev = bestVectorCandidate[baseName]
+                  val prev = bestVectorCandidate[key]
                   if (prev == null || prio > prev.first) {
-                    bestVectorCandidate[baseName] = prio to ze
+                    bestVectorCandidate[key] = prio to ze
                   }
                 }
               }
@@ -185,26 +191,28 @@ object ExternalPackImporter {
               normalizedPng = normalizeRasterToPng(rawBytes)
             } else if (vectorZe != null) {
               val rawBytes = zip.getInputStream(vectorZe).use { it.readBytes() }
-              if (!BinaryXmlDecoder.isBinaryXml(rawBytes)) {
+              val parsed = if (BinaryXmlDecoder.isBinaryXml(rawBytes)) {
+                BinaryXmlDecoder.decodeVectorGraphic(rawBytes)
+              } else {
                 val text = String(rawBytes, StandardCharsets.UTF_8)
-                val parsed = VectorParser.parse(text).getOrNull()
-                if (parsed != null) {
-                  val bmp = CraftRenderEngine.renderIcon(
-                    sizePx = 256,
-                    recipe = CraftStyleRecipe(
-                      baseShape = BaseShape.FRAMELESS,
-                      foregroundScale = 0.88f,
-                      foregroundShadow = 0f,
-                      outerShadowStrength = 0f,
-                    ),
-                    foregroundVector = parsed,
-                    bakeOuterShadow = false,
-                  )
-                  normalizedPng = ByteArrayOutputStream().use { out ->
-                    bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
-                    bmp.recycle()
-                    out.toByteArray()
-                  }
+                VectorParser.parse(text).getOrNull()
+              }
+              if (parsed != null) {
+                val bmp = CraftRenderEngine.renderIcon(
+                  sizePx = 256,
+                  recipe = CraftStyleRecipe(
+                    baseShape = BaseShape.FRAMELESS,
+                    foregroundScale = 0.88f,
+                    foregroundShadow = 0f,
+                    outerShadowStrength = 0f,
+                  ),
+                  foregroundVector = parsed,
+                  bakeOuterShadow = false,
+                )
+                normalizedPng = ByteArrayOutputStream().use { out ->
+                  bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+                  bmp.recycle()
+                  out.toByteArray()
                 }
               }
             }
@@ -257,9 +265,22 @@ object ExternalPackImporter {
     return if (pkg.contains('.')) pkg else ""
   }
 
+  internal fun stripDrawableRef(raw: String): String {
+    val tail = raw.trim().substringAfterLast('/')
+    val lower = tail.lowercase(Locale.ROOT)
+    return when {
+      lower.endsWith(".9.png") -> tail.dropLast(6)
+      lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".xml") -> tail.dropLast(4)
+      lower.endsWith(".webp") || lower.endsWith(".jpeg") -> tail.dropLast(5)
+      else -> tail
+    }.trim()
+  }
+
   private fun isAppFilterPath(lowerPath: String): Boolean {
     val file = lowerPath.substringAfterLast('/')
-    return file == "appfilter.xml" || (file.startsWith("appfilter") && file.endsWith(".xml"))
+    return file == "appfilter.xml" ||
+      (file.startsWith("appfilter") && file.endsWith(".xml")) ||
+      (lowerPath.contains("raw/") && file.startsWith("appfilter"))
   }
 
   private fun isDrawableXmlPath(lowerPath: String): Boolean {

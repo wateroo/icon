@@ -331,15 +331,32 @@ fun AppIconDetailScreen(
 
   if (showLibraryPickerSheet) {
     var pickerQuery by remember { mutableStateOf("") }
+    var selectedSourceFilter by remember { mutableStateOf<com.example.domain.model.IconSourceType?>(null) }
     var selectedCategory by remember { mutableStateOf("全部") }
-    val categories = remember(uiState.availableLibraryIcons) {
-      listOf("全部") + uiState.availableLibraryIcons.map { it.category }.distinct()
+    val sourceFilteredIcons = remember(uiState.availableLibraryIcons, selectedSourceFilter) {
+      val f = selectedSourceFilter
+      if (f == null) {
+        uiState.availableLibraryIcons
+      } else if (f == com.example.domain.model.IconSourceType.VECTOR_CUSTOM) {
+        uiState.availableLibraryIcons.filter {
+          it.sourceType == com.example.domain.model.IconSourceType.VECTOR_CUSTOM ||
+            it.sourceType == com.example.domain.model.IconSourceType.BUILTIN_GLYPH
+        }
+      } else {
+        uiState.availableLibraryIcons.filter { it.sourceType == f }
+      }
     }
-    val filteredIcons = remember(uiState.availableLibraryIcons, pickerQuery, selectedCategory) {
-      uiState.availableLibraryIcons.filter { item ->
+    val categories = remember(sourceFilteredIcons) {
+      listOf("全部") + sourceFilteredIcons.map { it.category }.distinct()
+    }
+    val currentPkg = uiState.app?.packageName
+    val filteredIcons = remember(sourceFilteredIcons, pickerQuery, selectedCategory, currentPkg) {
+      sourceFilteredIcons.filter { item ->
         val catOk = selectedCategory == "全部" || item.category == selectedCategory
         val qOk = pickerQuery.isBlank() || PinyinSearchUtil.matches(item.pinyinKey, pickerQuery)
         catOk && qOk
+      }.sortedByDescending { item ->
+        if (currentPkg != null && item.mappedPackages.contains(currentPkg)) 1 else 0
       }
     }
 
@@ -373,7 +390,7 @@ fun AppIconDetailScreen(
         OutlinedTextField(
           value = pickerQuery,
           onValueChange = { pickerQuery = it },
-          placeholder = { Text("搜索图标名称、包名或图标包") },
+          placeholder = { Text("搜索应用名、图标名或图标包") },
           singleLine = true,
           leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
           trailingIcon = {
@@ -393,6 +410,36 @@ fun AppIconDetailScreen(
           modifier = Modifier.fillMaxWidth().testTag("detail_picker_search"),
         )
         Spacer(modifier = Modifier.height(8.dp))
+        val sourceOptions = remember {
+          listOf(
+            null to "全部来源",
+            com.example.domain.model.IconSourceType.IMPORTED_PACK to "导入图标包",
+            com.example.domain.model.IconSourceType.INSTALLED_PACK to "已安装图标包",
+            com.example.domain.model.IconSourceType.VECTOR_CUSTOM to "矢量/匠心库",
+          )
+        }
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          sourceOptions.forEach { (srcType, label) ->
+            FilterChip(
+              selected = selectedSourceFilter == srcType,
+              onClick = {
+                selectedSourceFilter = srcType
+                selectedCategory = "全部"
+              },
+              label = { Text(label, maxLines = 1) },
+              colors = FilterChipDefaults.filterChipColors(
+                selectedContainerColor = palette.accentSoft,
+                selectedLabelColor = palette.accent,
+              ),
+            )
+          }
+        }
+        Spacer(modifier = Modifier.height(4.dp))
         Row(
           modifier = Modifier
             .fillMaxWidth()
