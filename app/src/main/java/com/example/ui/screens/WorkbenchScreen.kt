@@ -39,9 +39,11 @@ import androidx.compose.material.icons.automirrored.rounded.Redo
 import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.GridOn
 import androidx.compose.material.icons.rounded.LightMode
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -51,6 +53,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -60,7 +64,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -71,6 +78,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.repository.CraftIconRepository
+import com.example.domain.engine.PinyinSearchUtil
 import com.example.domain.model.BadgeAccent
 import com.example.domain.model.BaseShape
 import com.example.domain.model.ForegroundFinish
@@ -276,6 +284,12 @@ private fun WorkbenchSourcePanel(
   onUploadVector: () -> Unit,
 ) {
   val palette = LocalCraftPalette.current
+  var query by remember { mutableStateOf("") }
+  val filteredItems = remember(uiState.sourceItems, query) {
+    if (query.isBlank()) uiState.sourceItems
+    else uiState.sourceItems.filter { PinyinSearchUtil.matches(it.pinyinKey, query) }
+  }
+
   Column(modifier = Modifier.fillMaxSize().padding(14.dp)) {
     Row(
       modifier = Modifier.fillMaxWidth(),
@@ -300,11 +314,28 @@ private fun WorkbenchSourcePanel(
         Text("上传 SVG/XML")
       }
     }
-    Spacer(modifier = Modifier.height(10.dp))
-    Text(
-      text = "已安装图标包与矢量库（点击切换前景）",
-      style = MaterialTheme.typography.bodySmall,
-      color = palette.textSecondary,
+    Spacer(modifier = Modifier.height(8.dp))
+    OutlinedTextField(
+      value = query,
+      onValueChange = { query = it },
+      placeholder = { Text("搜索图标包或矢量资源 (${filteredItems.size})") },
+      singleLine = true,
+      leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
+      trailingIcon = {
+        if (query.isNotEmpty()) {
+          IconButton(onClick = { query = "" }) {
+            Icon(Icons.Rounded.Close, contentDescription = "清除")
+          }
+        }
+      },
+      shape = RoundedCornerShape(12.dp),
+      colors = OutlinedTextFieldDefaults.colors(
+        focusedContainerColor = palette.canvasBackground,
+        unfocusedContainerColor = palette.canvasBackground,
+        focusedBorderColor = palette.accent,
+        unfocusedBorderColor = palette.hairline,
+      ),
+      modifier = Modifier.fillMaxWidth(),
     )
     Spacer(modifier = Modifier.height(8.dp))
     LazyVerticalGrid(
@@ -313,7 +344,7 @@ private fun WorkbenchSourcePanel(
       horizontalArrangement = Arrangement.spacedBy(8.dp),
       modifier = Modifier.fillMaxSize(),
     ) {
-      items(uiState.sourceItems, key = { it.id }) { item ->
+      items(filteredItems, key = { it.id }) { item ->
         val selected = uiState.sourceRef == item.sourceRef || uiState.vectorAssetId == item.id
         Column(
           horizontalAlignment = Alignment.CenterHorizontally,

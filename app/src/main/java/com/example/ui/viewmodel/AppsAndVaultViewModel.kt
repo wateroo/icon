@@ -38,6 +38,7 @@ enum class AppListFilter(val label: String) {
 
 enum class LibrarySourceFilter(val label: String) {
   ALL("全部"),
+  IMPORTED_PACK("导入图标包"),
   INSTALLED_PACK("已安装图标包"),
   VECTOR_CUSTOM("上传矢量"),
   BUILTIN_GLYPH("匠心图库"),
@@ -111,7 +112,9 @@ class AppsAndVaultViewModel(
       val filterOk = when (ctrl.appFilter) {
         AppListFilter.ALL -> true
         AppListFilter.CUSTOMIZED -> entry.status == AdaptationStatus.CUSTOM_OVERRIDDEN
-        AppListFilter.PACK_MATCHED -> entry.candidates.any { it.sourceType == IconSourceType.INSTALLED_PACK }
+        AppListFilter.PACK_MATCHED -> entry.candidates.any {
+          it.sourceType == IconSourceType.INSTALLED_PACK || it.sourceType == IconSourceType.IMPORTED_PACK
+        }
         AppListFilter.AUTO_ONLY -> entry.status == AdaptationStatus.AUTO_ADAPTED
       }
       filterOk && PinyinSearchUtil.matches(entry.pinyinKey, query)
@@ -122,6 +125,7 @@ class AppsAndVaultViewModel(
     val filteredCatalog = allCatalog.filter { item ->
       val srcOk = when (ctrl.libSourceFilter) {
         LibrarySourceFilter.ALL -> true
+        LibrarySourceFilter.IMPORTED_PACK -> item.sourceType == IconSourceType.IMPORTED_PACK
         LibrarySourceFilter.INSTALLED_PACK -> item.sourceType == IconSourceType.INSTALLED_PACK
         LibrarySourceFilter.VECTOR_CUSTOM -> item.sourceType == IconSourceType.VECTOR_CUSTOM
         LibrarySourceFilter.BUILTIN_GLYPH -> item.sourceType == IconSourceType.BUILTIN_GLYPH
@@ -155,6 +159,11 @@ class AppsAndVaultViewModel(
 
   init {
     refreshInstalledPacks()
+    viewModelScope.launch {
+      repository.catalogVersionFlow.collect {
+        packCatalogFlow.value = repository.loadAllPackCatalogIcons()
+      }
+    }
   }
 
   fun selectSegment(segment: AppsTopSegment) {

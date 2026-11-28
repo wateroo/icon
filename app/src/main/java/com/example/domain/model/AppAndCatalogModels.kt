@@ -7,6 +7,7 @@ import kotlinx.serialization.Serializable
 enum class IconSourceType(val label: String) {
   AUTO_CRAFT("自动规则"),
   INSTALLED_PACK("已安装图标包"),
+  IMPORTED_PACK("导入图标包"),
   VECTOR_CUSTOM("本地矢量"),
   BUILTIN_GLYPH("匠心图库"),
   APP_ORIGINAL("应用原图"),
@@ -57,6 +58,7 @@ data class IconStyleCandidate(
   val packPackageName: String? = null,
   val drawableName: String? = null,
   val vectorAssetId: String? = null,
+  val imagePath: String? = null,
   val override: IconLayerOverride? = null,
 )
 
@@ -88,6 +90,7 @@ data class CatalogIconItem(
   val sourceRef: String,
   val packPackageName: String? = null,
   val drawableName: String? = null,
+  val imagePath: String? = null,
   val vectorGraphic: ParsedVectorGraphic? = null,
   val mappedPackages: List<String> = emptyList(),
   val sha256: String = "",
@@ -153,6 +156,7 @@ data class ManagedIconPackSummary(
   val isEnabled: Boolean,
   val isPreferred: Boolean,
   val updatedAtMillis: Long,
+  val isInstalledSystemPack: Boolean = false,
 )
 
 

@@ -4,8 +4,11 @@ import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.example.data.local.db.ManagedPackIconEntity
 import com.example.data.repository.CraftIconRepository
+import com.example.domain.model.AppAdaptationEntry
 import com.example.domain.model.ManagedIconPackSummary
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -19,8 +22,8 @@ import java.util.Locale
 
 enum class PackSourceFilter(val label: String) {
   ALL("全部来源"),
-  IMPORTED("外部导入"),
   INSTALLED("设备已安装"),
+  IMPORTED("导入/整合包"),
 }
 
 enum class PackSortBy(val label: String) {
@@ -39,11 +42,13 @@ data class PackFilterState(
   val onlyRedundant: Boolean = false,
   val sortBy: PackSortBy = PackSortBy.MATCH_COUNT,
   val isAscending: Boolean = false,
-  val isImporting: Boolean = false,
+  val isBusy: Boolean = false,
 )
 
 data class IconPackManagerUiState(
   val packs: List<ManagedIconPackSummary> = emptyList(),
+  val allPacks: List<ManagedIconPackSummary> = emptyList(),
+  val installedApps: List<AppAdaptationEntry> = emptyList(),
   val searchQuery: String = "",
   val sourceFilter: PackSourceFilter = PackSourceFilter.ALL,
   val onlyEnabled: Boolean = false,
@@ -51,20 +56,21 @@ data class IconPackManagerUiState(
   val onlyRedundant: Boolean = false,
   val sortBy: PackSortBy = PackSortBy.MATCH_COUNT,
   val isAscending: Boolean = false,
-  val isImporting: Boolean = false,
+  val isBusy: Boolean = false,
 )
 
 class IconPackManagerViewModel(private val repository: CraftIconRepository) : ViewModel() {
 
   private val filterState = MutableStateFlow(PackFilterState())
 
-  private val _events = MutableSharedFlow<String>()
+  private val _events = MutableSharedFlow<String>(extraBufferCapacity = 4)
   val events: SharedFlow<String> = _events.asSharedFlow()
 
   val uiState: StateFlow<IconPackManagerUiState> = combine(
     repository.managedPacksFlow,
+    repository.appAdaptationsFlow,
     filterState,
-  ) { packs, filter ->
+  ) { packs, apps, filter ->
     val filtered = packs.filter { p ->
       if (filter.searchQuery.isNotBlank()) {
         val q = filter.searchQuery.lowercase(Locale.ROOT)
@@ -72,8 +78,8 @@ class IconPackManagerViewModel(private val repository: CraftIconRepository) : Vi
           return@filter false
         }
       }
-      if (filter.sourceFilter == PackSourceFilter.IMPORTED && !p.sourceType.startsWith("IMPORTED")) return@filter false
-      if (filter.sourceFilter == PackSourceFilter.INSTALLED && p.sourceType.startsWith("IMPORTED")) return@filter false
+      if (filter.sourceFilter == PackSourceFilter.IMPORTED && p.isInstalledSystemPack) return@filter false
+      if (filter.sourceFilter == PackSourceFilter.INSTALLED && !p.isInstalledSystemPack) return@filter false
       if (filter.onlyEnabled && !p.isEnabled) return@filter false
       if (filter.onlyHighMatch && p.matchRatio < 0.4f) return@filter false
       if (filter.onlyRedundant && p.redundantCount <= 0) return@filter false
@@ -91,6 +97,8 @@ class IconPackManagerViewModel(private val repository: CraftIconRepository) : Vi
 
     IconPackManagerUiState(
       packs = finalPacks,
+      allPacks = packs,
+      installedApps = apps,
       searchQuery = filter.searchQuery,
       sourceFilter = filter.sourceFilter,
       onlyEnabled = filter.onlyEnabled,
@@ -98,13 +106,28 @@ class IconPackManagerViewModel(private val repository: CraftIconRepository) : Vi
       onlyRedundant = filter.onlyRedundant,
       sortBy = filter.sortBy,
       isAscending = filter.isAscending,
-      isImporting = filter.isImporting,
+      isBusy = filter.isBusy,
     )
   }.stateIn(
     scope = viewModelScope,
     started = SharingStarted.WhileSubscribed(5000),
     initialValue = IconPackManagerUiState(),
   )
+
+  init {
+    refreshInstalledPacks()
+  }
+
+  fun refreshInstalledPacks() {
+    viewModelScope.launch {
+      filterState.value = filterState.value.copy(isBusy = true)
+      val found = repository.refreshInstalledPacksSnapshot()
+      filterState.value = filterState.value.copy(isBusy = false)
+      if (found.isNotEmpty()) {
+        _events.tryEmit("已检测到 ${found.size} 个设备已安装图标包")
+      }
+    }
+  }
 
   fun updateSearchQuery(q: String) {
     filterState.value = filterState.value.copy(searchQuery = q)
@@ -137,13 +160,49 @@ class IconPackManagerViewModel(private val repository: CraftIconRepository) : Vi
 
   fun importPack(uri: Uri) {
     viewModelScope.launch {
-      filterState.value = filterState.value.copy(isImporting = true)
+      filterState.value = filterState.value.copy(isBusy = true)
       val res = repository.importExternalPack(uri)
-      filterState.value = filterState.value.copy(isImporting = false)
+      filterState.value = filterState.value.copy(isBusy = false)
       res.onSuccess {
-        _events.emit("成功导入图标包：${it.name}（共 ${it.iconCount} 枚图标）")
+        _events.emit("成功导入「${it.name}」（共 ${it.iconCount} 枚图标，已自动加入候选）")
       }.onFailure {
         _events.emit("导入失败：${it.message}")
+      }
+    }
+  }
+
+  fun cloneInstalledPack(packPackageName: String) {
+    viewModelScope.launch {
+      filterState.value = filterState.value.copy(isBusy = true)
+      val res = repository.cloneInstalledPackToManaged(packPackageName)
+      filterState.value = filterState.value.copy(isBusy = false)
+      res.onSuccess {
+        _events.emit("已克隆为本地可编辑包：${it.name}（${it.iconCount} 枚）")
+      }.onFailure {
+        _events.emit("克隆失败：${it.message}")
+      }
+    }
+  }
+
+  fun mergePacks(
+    selectedPackIds: List<String>,
+    mergedName: String,
+    deduplicateByHash: Boolean,
+    pruneUnmatched: Boolean,
+  ) {
+    viewModelScope.launch {
+      filterState.value = filterState.value.copy(isBusy = true)
+      val res = repository.mergeManagedPacks(
+        selectedPackIds = selectedPackIds,
+        mergedName = mergedName,
+        deduplicateByHash = deduplicateByHash,
+        pruneUnmatched = pruneUnmatched,
+      )
+      filterState.value = filterState.value.copy(isBusy = false)
+      res.onSuccess {
+        _events.emit("整合成功：「${it.name}」共保留 ${it.iconCount} 枚图标")
+      }.onFailure {
+        _events.emit("整合失败：${it.message}")
       }
     }
   }
@@ -151,13 +210,16 @@ class IconPackManagerViewModel(private val repository: CraftIconRepository) : Vi
   fun togglePackEnabled(packId: String, enabled: Boolean) {
     viewModelScope.launch {
       repository.togglePackEnabled(packId, enabled)
+      _events.tryEmit(if (enabled) "已启用该图标包参与适配" else "已停用该图标包")
     }
   }
 
   fun setPreferred(packId: String) {
     viewModelScope.launch {
-      repository.setPackPreferred(packId)
-      _events.emit("已设为首选图标包来源")
+      filterState.value = filterState.value.copy(isBusy = true)
+      repository.setPackPreferred(packId, applyImmediately = true)
+      filterState.value = filterState.value.copy(isBusy = false)
+      _events.emit("已设为首选图标包并更新应用适配")
     }
   }
 
@@ -172,6 +234,23 @@ class IconPackManagerViewModel(private val repository: CraftIconRepository) : Vi
     viewModelScope.launch {
       val count = repository.pruneRedundantIconsInPack(packId)
       _events.emit("已成功精简并清理 $count 枚未匹配或冗余图标")
+    }
+  }
+
+  fun observePackIcons(packId: String): Flow<List<ManagedPackIconEntity>> =
+    repository.observeIconsForPack(packId)
+
+  fun remapIconTarget(entryId: String, packId: String, targetPackageName: String) {
+    viewModelScope.launch {
+      repository.remapPackIconTarget(entryId, packId, targetPackageName)
+      _events.emit("已更新图标包名映射并同步到应用")
+    }
+  }
+
+  fun deletePackIcon(entryId: String, packId: String) {
+    viewModelScope.launch {
+      repository.deletePackIconEntry(entryId, packId)
+      _events.emit("已从图标包移除该图标")
     }
   }
 

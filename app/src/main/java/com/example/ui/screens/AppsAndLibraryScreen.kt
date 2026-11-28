@@ -290,7 +290,7 @@ fun AppsAndLibraryScreen(
                   CatalogIconImage(
                     item = item,
                     recipe = uiState.globalRecipe,
-                    applyCraftFrame = item.sourceType != IconSourceType.INSTALLED_PACK,
+                    applyCraftFrame = item.sourceType != IconSourceType.INSTALLED_PACK && item.sourceType != IconSourceType.IMPORTED_PACK,
                     repository = repository,
                     modifier = Modifier.size(64.dp),
                   )

@@ -48,6 +48,7 @@ data class WorkbenchUiState(
   val packPackageName: String? = null,
   val drawableName: String? = null,
   val vectorAssetId: String? = null,
+  val imagePath: String? = null,
   val previewBitmap: ImageBitmap? = null,
   val showSafeZone: Boolean = true,
   val darkWallpaperPreview: Boolean = false,
@@ -70,6 +71,7 @@ class WorkbenchViewModel(
     val packPackageName: String?,
     val drawableName: String?,
     val vectorAssetId: String?,
+    val imagePath: String?,
   )
 
   private val undoStack = ArrayDeque<Snapshot>()
@@ -91,7 +93,7 @@ class WorkbenchViewModel(
       val apps = repository.appAdaptationsFlow.first()
       val project = repository.activeProjectFlow.first()
       val customVectors = repository.customVectorAssetsFlow.first()
-      val packIcons = repository.loadInstalledPacksCatalog()
+      val packIcons = repository.loadAllPackCatalogIcons()
       val entry = apps.firstOrNull { it.packageName == packageName }
       val cand = entry?.selectedCandidate
       val initialRecipe = cand?.override?.applyTo(project.globalRecipe) ?: project.globalRecipe
@@ -106,6 +108,7 @@ class WorkbenchViewModel(
         packPackageName = cand?.packPackageName,
         drawableName = cand?.drawableName,
         vectorAssetId = cand?.vectorAssetId,
+        imagePath = cand?.imagePath,
         sourceItems = customVectors + packIcons + BuiltinCraftGlyphs.items,
         isLoaded = true,
       )
@@ -163,6 +166,7 @@ class WorkbenchViewModel(
         packPackageName = null,
         drawableName = null,
         vectorAssetId = null,
+        imagePath = null,
       )
     }
     schedulePreviewRender()
@@ -178,6 +182,7 @@ class WorkbenchViewModel(
         packPackageName = item.packPackageName,
         drawableName = item.drawableName,
         vectorAssetId = if (item.sourceType == IconSourceType.VECTOR_CUSTOM || item.sourceType == IconSourceType.BUILTIN_GLYPH) item.id else null,
+        imagePath = item.imagePath,
       )
     }
     schedulePreviewRender()
@@ -196,6 +201,7 @@ class WorkbenchViewModel(
               packPackageName = null,
               drawableName = null,
               vectorAssetId = item.id,
+              imagePath = null,
               sourceItems = listOf(item) + state.sourceItems.filterNot { it.id == item.id },
             )
           }
@@ -249,6 +255,7 @@ class WorkbenchViewModel(
         drawableName = s.drawableName,
         vectorAssetId = s.vectorAssetId,
         override = override,
+        imagePath = s.imagePath,
       )
       _events.tryEmit("已保存「${s.appLabel}」精修方案")
       onSaved()
@@ -265,6 +272,7 @@ class WorkbenchViewModel(
       packPackageName = s.packPackageName,
       drawableName = s.drawableName,
       vectorAssetId = s.vectorAssetId,
+      imagePath = s.imagePath,
     )
   }
 
@@ -285,6 +293,7 @@ class WorkbenchViewModel(
         packPackageName = snap.packPackageName,
         drawableName = snap.drawableName,
         vectorAssetId = snap.vectorAssetId,
+        imagePath = snap.imagePath,
         canUndo = undoStack.isNotEmpty(),
         canRedo = redoStack.isNotEmpty(),
       )
@@ -305,6 +314,7 @@ class WorkbenchViewModel(
         packPackageName = s.packPackageName,
         drawableName = s.drawableName,
         vectorAssetId = s.vectorAssetId,
+        imagePath = s.imagePath,
       )
       val bmp = repository.renderCandidateBitmap(
         appPackageName = s.packageName,

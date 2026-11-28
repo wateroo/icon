@@ -60,7 +60,9 @@ class AppDetailViewModel(
 
   init {
     viewModelScope.launch {
-      packIconsFlow.value = repository.loadInstalledPacksCatalog()
+      repository.catalogVersionFlow.collect {
+        packIconsFlow.value = repository.loadAllPackCatalogIcons()
+      }
     }
   }
 
@@ -91,6 +93,15 @@ class AppDetailViewModel(
             packPackageName = item.packPackageName.orEmpty(),
             packLabel = item.category,
             drawableName = item.drawableName.orEmpty(),
+          )
+        }
+        IconSourceType.IMPORTED_PACK -> {
+          repository.attachImportedPackIconToApp(
+            packageName = packageName,
+            packName = item.category,
+            packPackageName = item.packPackageName.orEmpty(),
+            drawableName = item.drawableName.orEmpty(),
+            imagePath = item.imagePath.orEmpty(),
           )
         }
         IconSourceType.VECTOR_CUSTOM, IconSourceType.BUILTIN_GLYPH -> {

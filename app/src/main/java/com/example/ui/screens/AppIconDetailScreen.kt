@@ -5,6 +5,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,19 +28,26 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.AutoFixHigh
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Collections
 import androidx.compose.material.icons.rounded.RestartAlt
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -59,6 +67,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.repository.CraftIconRepository
+import com.example.domain.engine.PinyinSearchUtil
 import com.example.domain.model.AdaptationStatus
 import com.example.ui.components.CatalogIconImage
 import com.example.ui.components.OriginalAppIconImage
@@ -309,7 +318,7 @@ fun AppIconDetailScreen(
                   ) {
                     Icon(Icons.Rounded.Collections, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("从已安装图标包 / 本地矢量库选用")
+                    Text("从图标包 / 本地矢量库选用")
                   }
                 }
               }
@@ -321,6 +330,19 @@ fun AppIconDetailScreen(
   }
 
   if (showLibraryPickerSheet) {
+    var pickerQuery by remember { mutableStateOf("") }
+    var selectedCategory by remember { mutableStateOf("全部") }
+    val categories = remember(uiState.availableLibraryIcons) {
+      listOf("全部") + uiState.availableLibraryIcons.map { it.category }.distinct()
+    }
+    val filteredIcons = remember(uiState.availableLibraryIcons, pickerQuery, selectedCategory) {
+      uiState.availableLibraryIcons.filter { item ->
+        val catOk = selectedCategory == "全部" || item.category == selectedCategory
+        val qOk = pickerQuery.isBlank() || PinyinSearchUtil.matches(item.pinyinKey, pickerQuery)
+        catOk && qOk
+      }
+    }
+
     ModalBottomSheet(
       onDismissRequest = { showLibraryPickerSheet = false },
       containerColor = palette.cardSurface,
@@ -331,44 +353,106 @@ fun AppIconDetailScreen(
           .padding(horizontal = 16.dp)
           .padding(bottom = 24.dp),
       ) {
-        Text(
-          text = "从图库挑选图标资源",
-          style = MaterialTheme.typography.titleLarge,
-          color = palette.textPrimary,
-        )
-        Spacer(modifier = Modifier.height(12.dp))
-        LazyVerticalGrid(
-          columns = GridCells.Adaptive(minSize = 76.dp),
-          verticalArrangement = Arrangement.spacedBy(12.dp),
-          horizontalArrangement = Arrangement.spacedBy(10.dp),
-          modifier = Modifier.height(340.dp),
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically,
         ) {
-          items(uiState.availableLibraryIcons, key = { it.id }) { item ->
-            Column(
-              horizontalAlignment = Alignment.CenterHorizontally,
-              modifier = Modifier
-                .clip(RoundedCornerShape(12.dp))
-                .clickable {
-                  viewModel.attachLibraryItem(item)
-                  showLibraryPickerSheet = false
-                }
-                .padding(6.dp),
-            ) {
-              CatalogIconImage(
-                item = item,
-                recipe = uiState.globalRecipe,
-                applyCraftFrame = false,
-                repository = repository,
-                modifier = Modifier.size(54.dp),
-              )
-              Spacer(modifier = Modifier.height(4.dp))
-              Text(
-                text = item.name,
-                style = MaterialTheme.typography.bodySmall,
-                color = palette.textSecondary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-              )
+          Text(
+            text = "从图库挑选图标资源",
+            style = MaterialTheme.typography.titleLarge,
+            color = palette.textPrimary,
+          )
+          Text(
+            text = "共 ${filteredIcons.size} 枚",
+            style = MaterialTheme.typography.labelMedium,
+            color = palette.textSecondary,
+          )
+        }
+        Spacer(modifier = Modifier.height(10.dp))
+        OutlinedTextField(
+          value = pickerQuery,
+          onValueChange = { pickerQuery = it },
+          placeholder = { Text("搜索图标名称、包名或图标包") },
+          singleLine = true,
+          leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+          trailingIcon = {
+            if (pickerQuery.isNotEmpty()) {
+              IconButton(onClick = { pickerQuery = "" }) {
+                Icon(Icons.Rounded.Close, contentDescription = "清除")
+              }
+            }
+          },
+          shape = RoundedCornerShape(12.dp),
+          colors = OutlinedTextFieldDefaults.colors(
+            focusedContainerColor = palette.canvasBackground,
+            unfocusedContainerColor = palette.canvasBackground,
+            focusedBorderColor = palette.accent,
+            unfocusedBorderColor = palette.hairline,
+          ),
+          modifier = Modifier.fillMaxWidth().testTag("detail_picker_search"),
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          categories.forEach { cat ->
+            FilterChip(
+              selected = selectedCategory == cat,
+              onClick = { selectedCategory = cat },
+              label = { Text(cat, maxLines = 1) },
+              colors = FilterChipDefaults.filterChipColors(
+                selectedContainerColor = palette.accentSoft,
+                selectedLabelColor = palette.accent,
+              ),
+            )
+          }
+        }
+        Spacer(modifier = Modifier.height(10.dp))
+        if (filteredIcons.isEmpty()) {
+          Box(
+            modifier = Modifier.fillMaxWidth().height(260.dp),
+            contentAlignment = Alignment.Center,
+          ) {
+            Text("暂无匹配的图标资源", color = palette.textSecondary)
+          }
+        } else {
+          LazyVerticalGrid(
+            columns = GridCells.Adaptive(minSize = 76.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.height(340.dp),
+          ) {
+            items(filteredIcons, key = { it.id }) { item ->
+              Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier
+                  .clip(RoundedCornerShape(12.dp))
+                  .clickable {
+                    viewModel.attachLibraryItem(item)
+                    showLibraryPickerSheet = false
+                  }
+                  .padding(6.dp),
+              ) {
+                CatalogIconImage(
+                  item = item,
+                  recipe = uiState.globalRecipe,
+                  applyCraftFrame = false,
+                  repository = repository,
+                  modifier = Modifier.size(54.dp),
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                  text = item.name,
+                  style = MaterialTheme.typography.bodySmall,
+                  color = palette.textSecondary,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+              }
             }
           }
         }

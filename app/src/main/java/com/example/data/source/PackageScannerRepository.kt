@@ -58,6 +58,10 @@ class PackageScannerRepository(private val context: Context) {
     "com.anddoes.launcher.THEME",
     "com.teslacoilsw.launcher.THEME",
     "ginlemon.smartlauncher.THEMES",
+    "org.adw.launcher.icons.ACTION_PICK_ICON",
+    "com.sonymobile.home.ICON_PACK",
+    "com.dlto.atom.launcher.THEME",
+    "com.lge.launcher2.THEME",
   )
 
   suspend fun scanInstalledLauncherApps(): List<InstalledLauncherApp> = withContext(Dispatchers.IO) {
@@ -100,10 +104,16 @@ class PackageScannerRepository(private val context: Context) {
         pm.queryIntentActivities(intent, 0)
       }
       for (ri in list) {
-        val pkg = ri.activityInfo?.packageName ?: continue
+        val ai = ri.activityInfo ?: continue
+        val pkg = ai.packageName ?: continue
         if (pkg == context.packageName) continue
         if (!packPackages.containsKey(pkg)) {
-          val label = ri.loadLabel(pm)?.toString()?.trim()?.ifEmpty { pkg } ?: pkg
+          val appLabel = ai.applicationInfo?.let {
+            runCatching { pm.getApplicationLabel(it)?.toString()?.trim() }.getOrNull()
+          }
+          val label = appLabel?.ifEmpty { null }
+            ?: ri.loadLabel(pm)?.toString()?.trim()?.ifEmpty { pkg }
+            ?: pkg
           packPackages[pkg] = label
         }
       }
@@ -206,13 +216,23 @@ class PackageScannerRepository(private val context: Context) {
         readAppFilterParser(parser, packPackageName, packLabel, entries)
         parser.close()
       } else {
-        // Fallback to assets/appfilter.xml
-        res.assets.open("appfilter.xml").use { input ->
-          val parser = Xml.newPullParser().apply {
-            setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
-            setInput(InputStreamReader(input))
+        val rawId = res.getIdentifier("appfilter", "raw", packPackageName)
+        if (rawId != 0) {
+          res.openRawResource(rawId).use { input ->
+            val parser = Xml.newPullParser().apply {
+              setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
+              setInput(InputStreamReader(input))
+            }
+            readAppFilterParser(parser, packPackageName, packLabel, entries)
           }
-          readAppFilterParser(parser, packPackageName, packLabel, entries)
+        } else {
+          res.assets.open("appfilter.xml").use { input ->
+            val parser = Xml.newPullParser().apply {
+              setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
+              setInput(InputStreamReader(input))
+            }
+            readAppFilterParser(parser, packPackageName, packLabel, entries)
+          }
         }
       }
     }
@@ -255,18 +275,30 @@ class PackageScannerRepository(private val context: Context) {
       val xmlId = res.getIdentifier("drawable", "xml", packPackageName)
       if (xmlId != 0) {
         val parser = res.getXml(xmlId)
-        var event = parser.eventType
-        while (event != XmlPullParser.END_DOCUMENT) {
-          if (event == XmlPullParser.START_TAG && parser.name == "item") {
-            val d = parser.getAttributeValue(null, "drawable")
-            if (!d.isNullOrBlank()) names += d
-          }
-          event = parser.next()
-        }
+        readDrawableXmlParser(parser, names)
         parser.close()
+      } else {
+        res.assets.open("drawable.xml").use { input ->
+          val parser = Xml.newPullParser().apply {
+            setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
+            setInput(InputStreamReader(input))
+          }
+          readDrawableXmlParser(parser, names)
+        }
       }
     }
     return names.toList()
+  }
+
+  private fun readDrawableXmlParser(parser: XmlPullParser, out: MutableSet<String>) {
+    var event = parser.eventType
+    while (event != XmlPullParser.END_DOCUMENT) {
+      if (event == XmlPullParser.START_TAG && parser.name == "item") {
+        val d = parser.getAttributeValue(null, "drawable")
+        if (!d.isNullOrBlank()) out += d
+      }
+      event = parser.next()
+    }
   }
 
   fun drawableToBitmap(drawable: Drawable, sizePx: Int): Bitmap {
