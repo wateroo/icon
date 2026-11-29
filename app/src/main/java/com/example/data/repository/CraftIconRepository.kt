@@ -266,7 +266,7 @@ class CraftIconRepository(
     val workerCount = Runtime.getRuntime().availableProcessors().coerceIn(4, 8)
     val sem = Semaphore(workerCount)
     val installedVisualSigCache = ConcurrentHashMap<String, IconDeduplicationEngine.VisualSignature?>()
-    val installedVisualNullSentinel = IconDeduplicationEngine.VisualSignature(0L, 0L, -1, -1, -1)
+    val installedVisualNullSentinel = IconDeduplicationEngine.VisualSignature(0L, 0L, 0L, -1, -1, -1)
 
     suspend fun getOrComputeInstalledSig(packPkg: String, drawableName: String): IconDeduplicationEngine.VisualSignature? {
       val key = "$packPkg:$drawableName"
@@ -353,6 +353,7 @@ class CraftIconRepository(
               importedEntries = importedEntries,
               existingCustomCandidates = customToPreserve,
               installedVisualSigs = installedSigs,
+              packCategories = prefs.packCategories,
             )
 
             if (!forceResetAuto && existing != null && existingStatus == AdaptationStatus.CUSTOM_OVERRIDDEN) {
@@ -416,6 +417,7 @@ class CraftIconRepository(
     importedEntries: List<ImportedPackMatchEntry>,
     existingCustomCandidates: List<IconStyleCandidate>,
     installedVisualSigs: Map<String, IconDeduplicationEngine.VisualSignature> = emptyMap(),
+    packCategories: Map<String, String> = emptyMap(),
   ): List<IconStyleCandidate> {
     val list = mutableListOf<IconStyleCandidate>()
     // 1. Default global craft adaptation of the app's own icon
@@ -427,7 +429,7 @@ class CraftIconRepository(
       sourceLabel = "拟物自动规则",
     )
 
-    // 2. Matched entries from enabled imported / cloned / merged packs (deduplicated per app by sha256, visual hash & path)
+    // 2. Matched entries from enabled imported / cloned / merged packs (deduplicated per app by sha256, pHash & path)
     val seenSha256 = HashSet<String>()
     val seenImagePaths = HashSet<String>()
     val seenVisualSigs = mutableListOf<IconDeduplicationEngine.VisualSignature>()
@@ -444,14 +446,32 @@ class CraftIconRepository(
       val imgPath = match.icon.imagePath
       if (!imgPath.isNullOrBlank() && !seenImagePaths.add(imgPath)) continue
 
-      if (checkVisualForImported && !imgPath.isNullOrBlank()) {
-        val sig = IconDeduplicationEngine.computeVisualSignature(File(context.filesDir, imgPath))
-        if (sig != null) {
-          if (seenVisualSigs.any { IconDeduplicationEngine.isVisuallySimilar(it, sig) }) {
-            continue
-          }
-          seenVisualSigs += sig
+      val parsedSig = IconDeduplicationEngine.VisualSignature.fromCompactMetadata(match.icon.visualHash)
+      val sig = if (checkVisualForImported) {
+        parsedSig ?: if (!imgPath.isNullOrBlank()) {
+          IconDeduplicationEngine.computeVisualSignature(File(context.filesDir, imgPath))
+        } else {
+          null
         }
+      } else {
+        parsedSig
+      }
+      if (checkVisualForImported && sig != null) {
+        if (seenVisualSigs.any { IconDeduplicationEngine.isVisuallySimilar(it, sig) }) {
+          continue
+        }
+        seenVisualSigs += sig
+      }
+
+      val originPackName = match.icon.sourcePackName.ifBlank { match.pack.name }
+      val resolvedStyleTag = match.icon.styleTag
+        .ifBlank { packCategories[match.icon.sourcePackId].orEmpty() }
+        .ifBlank { packCategories[match.pack.packId].orEmpty() }
+      val resolvedVisualHash = match.icon.visualHash.ifBlank { sig?.toCompactMetadata().orEmpty() }
+      val resolvedRef = if (resolvedStyleTag.isNotBlank() && resolvedStyleTag != originPackName) {
+        "$originPackName · $resolvedStyleTag / ${match.icon.drawableName}"
+      } else {
+        "$originPackName/${match.icon.drawableName}"
       }
 
       seenPackDrawablePairs.add("${match.pack.packageName}:${match.icon.drawableName}")
@@ -459,12 +479,15 @@ class CraftIconRepository(
         candidateId = "imp_${match.pack.packId}_${match.icon.drawableName}",
         title = "${app.label} · ${match.icon.drawableName}",
         sourceType = IconSourceType.IMPORTED_PACK,
-        sourceRef = "${match.pack.name}/${match.icon.drawableName}",
-        sourceLabel = match.pack.name,
+        sourceRef = resolvedRef,
+        sourceLabel = originPackName,
         packPackageName = match.pack.packageName,
         drawableName = match.icon.drawableName,
         imagePath = imgPath,
         sha256 = sha,
+        styleTag = resolvedStyleTag,
+        sourcePackName = originPackName,
+        visualHash = resolvedVisualHash,
       )
     }
 
@@ -479,6 +502,7 @@ class CraftIconRepository(
         }
         seenVisualSigs += sig
       }
+      val instStyleTag = packCategories["installed:${entry.packPackageName}"].orEmpty()
       list += IconStyleCandidate(
         candidateId = "pack_${entry.packPackageName}_${entry.drawableName}",
         title = app.label,
@@ -487,6 +511,9 @@ class CraftIconRepository(
         sourceLabel = entry.packLabel,
         packPackageName = entry.packPackageName,
         drawableName = entry.drawableName,
+        styleTag = instStyleTag,
+        sourcePackName = entry.packLabel,
+        visualHash = sig?.toCompactMetadata().orEmpty(),
       )
     }
 
@@ -502,14 +529,23 @@ class CraftIconRepository(
       )
     }
 
-    // 5. Preserve user-uploaded or workbench-edited candidates without duplicating identical imagePath/sha256
+    // 5. Preserve user-uploaded or workbench-edited candidates without duplicating identical imagePath/sha256/pHash
     for (custom in existingCustomCandidates) {
       val dupById = list.any { it.candidateId == custom.candidateId }
       val dupByPath = !custom.imagePath.isNullOrBlank() && custom.override == null &&
         list.any { it.imagePath == custom.imagePath && it.override == null }
       val dupBySha = custom.sha256.isNotBlank() && custom.override == null &&
         list.any { it.sha256 == custom.sha256 && it.override == null }
-      if (!dupById && !dupByPath && !dupBySha) {
+      val customSig = if (custom.override == null) {
+        IconDeduplicationEngine.VisualSignature.fromCompactMetadata(custom.visualHash)
+      } else {
+        null
+      }
+      val dupByVisual = customSig != null && seenVisualSigs.any {
+        IconDeduplicationEngine.isVisuallySimilar(it, customSig)
+      }
+      if (!dupById && !dupByPath && !dupBySha && !dupByVisual) {
+        if (customSig != null) seenVisualSigs += customSig
         list += custom
       }
     }
@@ -815,6 +851,11 @@ class CraftIconRepository(
       existingMatch.candidateId
     } else {
       val candId = "imp_${packageName}_${drawableName}_${imagePath.hashCode().toUInt()}"
+      val vHash = if (imagePath.isNotBlank()) {
+        IconDeduplicationEngine.computeVisualHashMetadata(File(context.filesDir, imagePath))
+      } else {
+        ""
+      }
       list.removeAll { it.candidateId == candId }
       list.add(
         0,
@@ -828,6 +869,8 @@ class CraftIconRepository(
           drawableName = drawableName,
           imagePath = imagePath,
           sha256 = sha256,
+          sourcePackName = packName,
+          visualHash = vHash,
         ),
       )
       candId
@@ -1705,6 +1748,10 @@ class CraftIconRepository(
           imagePath = "managed_packs/${res.packId}/${e.safeFileName}",
           sha256 = e.sha256,
           isVector = false,
+          visualHash = e.visualHash,
+          styleTag = "",
+          sourcePackName = res.name,
+          sourcePackId = res.packId,
         )
       }
       iconEntities.chunked(1000).forEach { dao.upsertManagedIcons(it) }
@@ -1746,6 +1793,10 @@ class CraftIconRepository(
             imagePath = "managed_packs/${res.packId}/${e.safeFileName}",
             sha256 = e.sha256,
             isVector = false,
+            visualHash = e.visualHash,
+            styleTag = "",
+            sourcePackName = res.name,
+            sourcePackId = res.packId,
           )
         }
         iconEntities.chunked(1000).forEach { dao.upsertManagedIcons(it) }
@@ -1785,6 +1836,7 @@ class CraftIconRepository(
           async(Dispatchers.IO) {
             sem.withPermit {
               val bmp = scanner.loadPackDrawableBitmap(info.packageName, drawableName, 256) ?: return@withPermit null
+              val vHash = IconDeduplicationEngine.computeVisualSignatureFromBitmap(bmp)?.toCompactMetadata().orEmpty()
               val pngBytes = ByteArrayOutputStream().use { out ->
                 bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
                 bmp.recycle()
@@ -1802,6 +1854,10 @@ class CraftIconRepository(
                 imagePath = "managed_packs/$packId/$safeStem.png",
                 sha256 = sha,
                 isVector = false,
+                visualHash = vHash,
+                styleTag = "",
+                sourcePackName = info.label,
+                sourcePackId = "installed:${info.packageName}",
               )
             }
           }
@@ -1868,7 +1924,9 @@ class CraftIconRepository(
         }
       }
 
-      // Collect all source icons in priority order
+      // Collect all source icons in priority order + pack category metadata
+      val prefs = settings.preferencesFlow.first()
+      val srcPackById = resolvedRoomPackIds.mapNotNull { dao.getManagedPack(it) }.associateBy { it.packId }
       val allSrcIcons = resolvedRoomPackIds.map { id -> id to dao.getIconsForPack(id) }
 
       // Cross-pack mapping aggregation:
@@ -1915,13 +1973,15 @@ class CraftIconRepository(
         }
       }
 
-      // Precompute visual signatures in parallel when deduplicating so same-artwork icons across resolutions/encodings merge cleanly
+      // Reuse persisted pHash metadata first; compute in parallel only for legacy icons lacking visualHash
       val visualSigByEntryId: Map<String, IconDeduplicationEngine.VisualSignature> = if (deduplicateByHash) {
         val sem = Semaphore(Runtime.getRuntime().availableProcessors().coerceIn(4, 8))
         val uniqueIcons = allSrcIcons.flatMap { it.second }
         coroutineScope {
           uniqueIcons.map { icon ->
             async(Dispatchers.Default) {
+              val cached = IconDeduplicationEngine.VisualSignature.fromCompactMetadata(icon.visualHash)
+              if (cached != null) return@async icon.entryId to cached
               val path = icon.imagePath ?: return@async null
               sem.withPermit {
                 val sig = IconDeduplicationEngine.computeVisualSignature(File(context.filesDir, path))
@@ -2064,6 +2124,13 @@ class CraftIconRepository(
             ?: globalNameToBestTitle[icon.drawableName.lowercase(Locale.ROOT)]
             ?: icon.title
 
+          val originPackId = icon.sourcePackId.ifBlank { icon.packId }
+          val originPackName = icon.sourcePackName.ifBlank { srcPackById[icon.packId]?.name ?: cleanName }
+          val originStyleTag = icon.styleTag
+            .ifBlank { prefs.packCategories[originPackId].orEmpty() }
+            .ifBlank { prefs.packCategories[icon.packId].orEmpty() }
+            .ifBlank { originPackName }
+
           val mergedIcon = ManagedPackIconEntity(
             entryId = "${newPackId}_$stem",
             packId = newPackId,
@@ -2074,6 +2141,10 @@ class CraftIconRepository(
             imagePath = "managed_packs/$newPackId/$stem.png",
             sha256 = icon.sha256,
             isVector = icon.isVector,
+            visualHash = sig?.toCompactMetadata() ?: icon.visualHash,
+            styleTag = originStyleTag,
+            sourcePackName = originPackName,
+            sourcePackId = originPackId,
           )
 
           if (icon.sha256.isNotEmpty()) {
@@ -2601,6 +2672,7 @@ class CraftIconRepository(
     val packId = "pack_custom_studio"
     val now = System.currentTimeMillis()
     val mapped = if (!bindPackage.isNullOrBlank()) listOf(bindPackage) else emptyList()
+    val vHash = IconDeduplicationEngine.computeVisualHashMetadata(File(context.filesDir, imagePath))
     dao.upsertManagedIcons(
       listOf(
         ManagedPackIconEntity(
@@ -2613,6 +2685,10 @@ class CraftIconRepository(
           imagePath = imagePath,
           sha256 = sha256,
           isVector = false,
+          visualHash = vHash,
+          styleTag = "工坊自制",
+          sourcePackName = "工坊自制图标",
+          sourcePackId = packId,
         ),
       ),
     )
@@ -2701,6 +2777,7 @@ class CraftIconRepository(
     }
     if (targetPacks.isEmpty()) return@withContext emptyList()
 
+    val prefs = settings.preferencesFlow.first()
     val appLabelsByPkg = dao.getAllAppMappingsSnapshot().associate { it.packageName to it.appLabel }
     val sem = Semaphore(Runtime.getRuntime().availableProcessors().coerceIn(4, 8))
 
@@ -2708,15 +2785,23 @@ class CraftIconRepository(
       dao.getIconsForPack(pack.packId).map { icon -> pack to icon }
     }
 
+    val backfillUpdates = java.util.concurrent.ConcurrentLinkedQueue<ManagedPackIconEntity>()
     val inputs = coroutineScope {
       rawEntries.map { (pack, icon) ->
         async(Dispatchers.Default) {
           val mapped = parseMappedPackagesFast(icon.mappedPackagesJson)
-          val sig = icon.imagePath?.let { path ->
+          val cachedSig = IconDeduplicationEngine.VisualSignature.fromCompactMetadata(icon.visualHash)
+          val sig = cachedSig ?: icon.imagePath?.let { path ->
             sem.withPermit {
               IconDeduplicationEngine.computeVisualSignature(File(context.filesDir, path))
             }
+          }?.also { computed ->
+            backfillUpdates.add(icon.copy(visualHash = computed.toCompactMetadata()))
           }
+          val resolvedStyleTag = icon.styleTag
+            .ifBlank { prefs.packCategories[icon.sourcePackId].orEmpty() }
+            .ifBlank { prefs.packCategories[pack.packId].orEmpty() }
+          val resolvedSourcePackName = icon.sourcePackName.ifBlank { pack.name }
           IconDeduplicationEngine.IconDedupInput(
             entryId = icon.entryId,
             packId = pack.packId,
@@ -2730,9 +2815,17 @@ class CraftIconRepository(
             visualSignature = sig,
             widthPx = sig?.width ?: 0,
             heightPx = sig?.height ?: 0,
+            styleTag = resolvedStyleTag,
+            sourcePackName = resolvedSourcePackName,
           )
         }
       }.awaitAll()
+    }
+
+    if (backfillUpdates.isNotEmpty()) {
+      withContext(Dispatchers.IO) {
+        backfillUpdates.toList().chunked(500).forEach { dao.upsertManagedIcons(it) }
+      }
     }
 
     IconDeduplicationEngine.findDuplicateGroups(

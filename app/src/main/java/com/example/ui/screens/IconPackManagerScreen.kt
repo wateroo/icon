@@ -1204,7 +1204,9 @@ private fun PackIconsBrowserSheet(
       base.filter {
         it.title.lowercase(Locale.ROOT).contains(q) ||
           it.drawableName.lowercase(Locale.ROOT).contains(q) ||
-          it.mappedPackagesJson.lowercase(Locale.ROOT).contains(q)
+          it.mappedPackagesJson.lowercase(Locale.ROOT).contains(q) ||
+          it.sourcePackName.lowercase(Locale.ROOT).contains(q) ||
+          it.styleTag.lowercase(Locale.ROOT).contains(q)
       }
     }
   }
@@ -1427,6 +1429,25 @@ private fun PackIconsBrowserSheet(
                   maxLines = 1,
                   overflow = TextOverflow.Ellipsis,
                 )
+                val originLabel = buildString {
+                  if (icon.sourcePackName.isNotBlank() && icon.sourcePackName != pack.name) {
+                    append("来源：")
+                    append(icon.sourcePackName)
+                  }
+                  if (icon.styleTag.isNotBlank() && icon.styleTag != icon.sourcePackName) {
+                    if (isNotEmpty()) append(" · ") else append("风格：")
+                    append(icon.styleTag)
+                  }
+                }
+                if (originLabel.isNotBlank()) {
+                  Text(
+                    text = originLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.accent,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                  )
+                }
               }
               IconButton(onClick = { remappingIcon = icon }) {
                 Icon(Icons.Rounded.Edit, contentDescription = "修改包名映射", tint = palette.accent, modifier = Modifier.size(18.dp))

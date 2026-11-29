@@ -6,17 +6,59 @@ import com.example.domain.model.DuplicateIconGroup
 import com.example.domain.model.DuplicateIconMember
 import com.example.domain.model.DuplicateReason
 import java.io.File
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.sqrt
 
 object IconDeduplicationEngine {
 
+  private const val DCT_SIZE = 32
+  private const val PHASH_DIM = 8
+
+  // Separable 32x8 DCT-II basis table: COS_TABLE[u][x] = alpha(u) * cos((2x + 1) * u * PI / (2 * 32))
+  private val DCT_COS_TABLE: Array<DoubleArray> = Array(PHASH_DIM) { u ->
+    val scale = if (u == 0) sqrt(1.0 / DCT_SIZE) else sqrt(2.0 / DCT_SIZE)
+    DoubleArray(DCT_SIZE) { x ->
+      scale * cos((2.0 * x + 1.0) * u * PI / (2.0 * DCT_SIZE))
+    }
+  }
+
   data class VisualSignature(
+    val pHash: Long,
     val dHash: Long,
     val quadColors555: Long,
     val centerRgb: Int,
     val width: Int,
     val height: Int,
-  )
+  ) {
+    val pHashHex: String
+      get() = java.lang.Long.toUnsignedString(pHash, 16).padStart(16, '0')
+
+    fun toCompactMetadata(): String =
+      "${java.lang.Long.toUnsignedString(pHash, 16)}:${java.lang.Long.toUnsignedString(dHash, 16)}:" +
+        "${java.lang.Long.toUnsignedString(quadColors555, 16)}:${Integer.toUnsignedString(centerRgb, 16)}:${width}x${height}"
+
+    companion object {
+      fun fromCompactMetadata(raw: String): VisualSignature? {
+        if (raw.isBlank()) return null
+        val parts = raw.split(':')
+        if (parts.size != 5) return null
+        val wh = parts[4].split('x')
+        if (wh.size != 2) return null
+        return runCatching {
+          VisualSignature(
+            pHash = java.lang.Long.parseUnsignedLong(parts[0], 16),
+            dHash = java.lang.Long.parseUnsignedLong(parts[1], 16),
+            quadColors555 = java.lang.Long.parseUnsignedLong(parts[2], 16),
+            centerRgb = Integer.parseUnsignedInt(parts[3], 16),
+            width = wh[0].toInt(),
+            height = wh[1].toInt(),
+          )
+        }.getOrNull()
+      }
+    }
+  }
 
   data class IconDedupInput(
     val entryId: String,
@@ -31,30 +73,48 @@ object IconDeduplicationEngine {
     val visualSignature: VisualSignature?,
     val widthPx: Int,
     val heightPx: Int,
+    val styleTag: String = "",
+    val sourcePackName: String = "",
   )
+
+  private val LOW_FREQ_AC_MODES: Array<IntArray> = buildList {
+    for (u in 0 until PHASH_DIM) {
+      for (v in 0 until PHASH_DIM) {
+        if (u == 0 && v == 0) continue
+        add(intArrayOf(u, v, u * u + v * v))
+      }
+    }
+  }.sortedWith(compareBy<IntArray> { it[2] }.thenBy { it[0] }.thenBy { it[1] })
+    .take(31)
+    .toTypedArray()
+
+  fun computeVisualHashMetadata(file: File): String =
+    computeVisualSignature(file)?.toCompactMetadata().orEmpty()
 
   fun computeVisualSignature(file: File): VisualSignature? {
     if (!file.exists() || file.length() <= 0L) return null
-    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    BitmapFactory.decodeFile(file.absolutePath, bounds)
-    val srcW = bounds.outWidth
-    val srcH = bounds.outHeight
-    if (srcW <= 0 || srcH <= 0) return null
+    return runCatching {
+      val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+      BitmapFactory.decodeFile(file.absolutePath, bounds)
+      val srcW = bounds.outWidth
+      val srcH = bounds.outHeight
+      if (srcW <= 0 || srcH <= 0) return@runCatching null
 
-    var sampleSize = 1
-    while (srcW / (sampleSize * 2) >= 24 && srcH / (sampleSize * 2) >= 24) {
-      sampleSize *= 2
-    }
-    val decodeOpts = BitmapFactory.Options().apply {
-      inSampleSize = sampleSize
-      inPreferredConfig = Bitmap.Config.ARGB_8888
-    }
-    val decoded = BitmapFactory.decodeFile(file.absolutePath, decodeOpts) ?: return null
-    return try {
-      computeVisualSignatureFromBitmap(decoded, srcW, srcH)
-    } finally {
-      decoded.recycle()
-    }
+      var sampleSize = 1
+      while (srcW / (sampleSize * 2) >= 32 && srcH / (sampleSize * 2) >= 32) {
+        sampleSize *= 2
+      }
+      val decodeOpts = BitmapFactory.Options().apply {
+        inSampleSize = sampleSize
+        inPreferredConfig = Bitmap.Config.ARGB_8888
+      }
+      val decoded = BitmapFactory.decodeFile(file.absolutePath, decodeOpts) ?: return@runCatching null
+      try {
+        computeVisualSignatureFromBitmap(decoded, srcW, srcH)
+      } finally {
+        decoded.recycle()
+      }
+    }.getOrNull()
   }
 
   fun computeVisualSignatureFromBitmap(
@@ -63,24 +123,26 @@ object IconDeduplicationEngine {
     originalHeight: Int = bitmap.height,
   ): VisualSignature? {
     if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) return null
-    val scaled = if (bitmap.width != 16 || bitmap.height != 16) {
-      Bitmap.createScaledBitmap(bitmap, 16, 16, true)
-    } else {
-      bitmap
-    }
-    return try {
-      val pixels = IntArray(16 * 16)
-      scaled.getPixels(pixels, 0, 16, 0, 0, 16, 16)
-      computeVisualSignatureFromArgb(pixels, 16, 16, originalWidth, originalHeight)
-    } finally {
-      if (scaled !== bitmap) scaled.recycle()
-    }
+    return runCatching {
+      val scaled = if (bitmap.width != DCT_SIZE || bitmap.height != DCT_SIZE) {
+        Bitmap.createScaledBitmap(bitmap, DCT_SIZE, DCT_SIZE, true)
+      } else {
+        bitmap
+      }
+      try {
+        val pixels = IntArray(DCT_SIZE * DCT_SIZE)
+        scaled.getPixels(pixels, 0, DCT_SIZE, 0, 0, DCT_SIZE, DCT_SIZE)
+        computeVisualSignatureFromArgb(pixels, DCT_SIZE, DCT_SIZE, originalWidth, originalHeight)
+      } finally {
+        if (scaled !== bitmap) scaled.recycle()
+      }
+    }.getOrNull()
   }
 
   /**
-   * Pure-Kotlin visual signature computation from any ARGB pixel buffer.
-   * Composites transparent pixels onto a neutral light-gray backdrop so
-   * transparent borders don't distort luminance or color comparisons.
+   * Pure-Kotlin Perceptual Hashing (64-bit DCT pHash + 64-bit dHash + Quadrant RGB555 + Center RGB)
+   * from any ARGB pixel buffer. Composites transparent pixels onto a neutral backdrop so
+   * alpha-padded edges don't distort perceptual frequency or luminance comparisons.
    */
   fun computeVisualSignatureFromArgb(
     argb: IntArray,
@@ -90,10 +152,90 @@ object IconDeduplicationEngine {
     originalHeight: Int = gridH,
   ): VisualSignature {
     if (gridW <= 0 || gridH <= 0 || argb.size < gridW * gridH) {
-      return VisualSignature(0L, 0L, 0, originalWidth, originalHeight)
+      return VisualSignature(0L, 0L, 0L, 0, originalWidth, originalHeight)
     }
 
-    // 1. Sample 9x8 luminance grid for 64-bit dHash
+    // 1. Sample 32x32 luminance matrix and compute 64-bit DCT Perceptual Hash (pHash)
+    val luma32 = DoubleArray(DCT_SIZE * DCT_SIZE)
+    var opaqueCount = 0
+    for (y in 0 until DCT_SIZE) {
+      val sy = ((y + 0.5) * gridH / DCT_SIZE).toInt().coerceIn(0, gridH - 1)
+      val rowOff = y * DCT_SIZE
+      for (x in 0 until DCT_SIZE) {
+        val sx = ((x + 0.5) * gridW / DCT_SIZE).toInt().coerceIn(0, gridW - 1)
+        val c = argb[sy * gridW + sx]
+        if (((c ushr 24) and 0xFF) >= 128) opaqueCount++
+        val (r, g, b) = compositeOverNeutral(c)
+        luma32[rowOff + x] = 0.299 * r + 0.587 * g + 0.114 * b
+      }
+    }
+
+    // Separable 2D DCT-II for low-frequency 8x8 block
+    val rowDct = DoubleArray(DCT_SIZE * PHASH_DIM)
+    for (y in 0 until DCT_SIZE) {
+      val inOff = y * DCT_SIZE
+      val outOff = y * PHASH_DIM
+      for (v in 0 until PHASH_DIM) {
+        val cosRow = DCT_COS_TABLE[v]
+        var sum = 0.0
+        for (x in 0 until DCT_SIZE) {
+          sum += luma32[inOff + x] * cosRow[x]
+        }
+        rowDct[outOff + v] = sum
+      }
+    }
+
+    val dct8x8 = DoubleArray(PHASH_DIM * PHASH_DIM)
+    for (u in 0 until PHASH_DIM) {
+      val cosCol = DCT_COS_TABLE[u]
+      val outOff = u * PHASH_DIM
+      for (v in 0 until PHASH_DIM) {
+        var sum = 0.0
+        for (y in 0 until DCT_SIZE) {
+          sum += rowDct[y * PHASH_DIM + v] * cosCol[y]
+        }
+        dct8x8[outOff + v] = sum
+      }
+    }
+
+    // Extract the lowest 31 AC frequency modes and encode noise-floored sign + energy bits.
+    // Using an energy-relative noiseFloor prevents symmetric or flat-region zero modes from flipping bits.
+    val acValues = DoubleArray(LOW_FREQ_AC_MODES.size)
+    var sumAbs = 0.0
+    var sumSq = 0.0
+    for (k in LOW_FREQ_AC_MODES.indices) {
+      val mode = LOW_FREQ_AC_MODES[k]
+      val coeff = dct8x8[mode[0] * PHASH_DIM + mode[1]]
+      acValues[k] = coeff
+      sumAbs += abs(coeff)
+      sumSq += coeff * coeff
+    }
+    val meanAbs = sumAbs / acValues.size.toDouble()
+    val rmsAc = sqrt(sumSq / acValues.size.toDouble())
+    val noiseFloor = maxOf(8.0, rmsAc * 0.15)
+    val energyThreshold = maxOf(8.0, meanAbs * 0.70)
+
+    var pHash = 0L
+    // Bit 0 encodes dense opaque foreground coverage (>= 50%)
+    if (opaqueCount >= (DCT_SIZE * DCT_SIZE) / 2) {
+      pHash = pHash or 1L
+    }
+    // Bits 1..31 encode noise-gated polarity; bits 32..62 encode spectral energy dominance
+    for (k in acValues.indices) {
+      val coeff = acValues[k]
+      if (coeff > noiseFloor) {
+        pHash = pHash or (1L shl (1 + k))
+      }
+      if (abs(coeff) > energyThreshold) {
+        pHash = pHash or (1L shl (32 + k))
+      }
+    }
+    // Bit 63 encodes global DC brightness bias
+    if (dct8x8[0] > 32.0 * 140.0) {
+      pHash = pHash or (1L shl 63)
+    }
+
+    // 2. Sample 9x8 luminance grid for 64-bit dHash
     val luma9x8 = IntArray(9 * 8)
     for (y in 0 until 8) {
       val sy = ((y + 0.5f) * gridH / 8f).toInt().coerceIn(0, gridH - 1)
@@ -116,7 +258,7 @@ object IconDeduplicationEngine {
       }
     }
 
-    // 2. Compute 4 quadrant RGB555 colors packed into 60 bits of quadColors555
+    // 3. Compute 4 quadrant RGB555 colors packed into 60 bits of quadColors555
     val halfW = (gridW / 2).coerceAtLeast(1)
     val halfH = (gridH / 2).coerceAtLeast(1)
     var quadPacked = 0L
@@ -151,7 +293,7 @@ object IconDeduplicationEngine {
       quadPacked = quadPacked or (rgb555 shl (q * 15))
     }
 
-    // 3. Center 50% average RGB
+    // 4. Center 50% average RGB
     val cStartX = (gridW / 4).coerceIn(0, gridW - 1)
     val cEndX = (gridW * 3 / 4).coerceAtLeast(cStartX + 1).coerceAtMost(gridW)
     val cStartY = (gridH / 4).coerceIn(0, gridH - 1)
@@ -173,6 +315,7 @@ object IconDeduplicationEngine {
     val centerRgb = (((cR / cc) and 0xFF) shl 16) or (((cG / cc) and 0xFF) shl 8) or ((cB / cc) and 0xFF)
 
     return VisualSignature(
+      pHash = pHash,
       dHash = dHash,
       quadColors555 = quadPacked,
       centerRgb = centerRgb,
@@ -196,10 +339,19 @@ object IconDeduplicationEngine {
     )
   }
 
-  fun isVisuallySimilar(a: VisualSignature, b: VisualSignature): Boolean {
-    val hashDist = java.lang.Long.bitCount(a.dHash xor b.dHash)
-    if (hashDist > 5) return false
+  fun pHashDistance(a: VisualSignature, b: VisualSignature): Int =
+    java.lang.Long.bitCount(a.pHash xor b.pHash)
 
+  fun isVisuallySimilar(a: VisualSignature, b: VisualSignature): Boolean {
+    // 1. DCT Perceptual Hash (pHash) Hamming distance check (<= 6 out of 64 bits -> >90% structural match)
+    val pDist = java.lang.Long.bitCount(a.pHash xor b.pHash)
+    if (pDist > 6) return false
+
+    // 2. Gradient dHash Hamming distance check (handles asymmetric borders/orientation)
+    val dDist = java.lang.Long.bitCount(a.dHash xor b.dHash)
+    if (dDist > 8) return false
+
+    // 3. Center & quadrant chromatic guards prevent collapsing different color themes (e.g. dark vs light)
     val ar = (a.centerRgb ushr 16) and 0xFF
     val ag = (a.centerRgb ushr 8) and 0xFF
     val ab = a.centerRgb and 0xFF
@@ -247,13 +399,13 @@ object IconDeduplicationEngine {
       groups += DuplicateIconGroup(
         groupId = "exact_${sha.take(16)}_${primary.entryId}",
         reason = DuplicateReason.EXACT_HASH,
-        detailLabel = "完全相同图标文件 (${cluster.size} 份)",
+        detailLabel = "完全相同文件 (SHA-256 一致 · ${cluster.size} 份)",
         primary = primary.toMember(isKeepPrimary = true),
         duplicates = dups.map { it.toMember(isKeepPrimary = false) },
       )
     }
 
-    // Pass 2: Visually similar duplicates using coarse RGB bucketing for fast O(N) scan
+    // Pass 2: Perceptual Hash (pHash DCT + dHash + Quadrant RGB) visual duplicates
     val remainingForVisual = sorted.filter { !consumedIds.contains(it.entryId) && it.visualSignature != null }
     val buckets = HashMap<Int, MutableList<IconDedupInput>>()
     val visualConsumed = HashSet<String>()
@@ -297,14 +449,14 @@ object IconDeduplicationEngine {
         if (existingIdx >= 0) {
           val old = groups[existingIdx]
           groups[existingIdx] = old.copy(
-            detailLabel = "视觉相似图标 (${old.duplicates.size + 2} 份)",
+            detailLabel = "感知哈希 (pHash) 视觉重复 (${old.duplicates.size + 2} 份)",
             duplicates = old.duplicates + item.toMember(isKeepPrimary = false),
           )
         } else {
           groups += DuplicateIconGroup(
             groupId = groupKey,
             reason = DuplicateReason.VISUAL_SIMILAR,
-            detailLabel = "视觉相似 / 同图不同尺寸 (2 份)",
+            detailLabel = "感知哈希 (pHash) 视觉重复 / 同图不同尺寸 (2 份)",
             primary = matchedPrimary.toMember(isKeepPrimary = true),
             duplicates = listOf(item.toMember(isKeepPrimary = false)),
           )
@@ -313,7 +465,7 @@ object IconDeduplicationEngine {
     }
     consumedIds.addAll(visualConsumed)
 
-    // Pass 3 (opt-in only): Same-app multiple bound icons (different artwork both bound to the exact same package)
+    // Pass 3 (opt-in only): Same-app multiple distinct styles bound to the exact same package
     if (includeSameAppMultiple) {
       val remainingForApp = sorted.filter { !consumedIds.contains(it.entryId) && it.mappedPackages.isNotEmpty() }
       val byAppPkg = LinkedHashMap<String, MutableList<IconDedupInput>>()
@@ -334,7 +486,7 @@ object IconDeduplicationEngine {
         groups += DuplicateIconGroup(
           groupId = "app_${pkg}_${primary.entryId}",
           reason = DuplicateReason.SAME_APP_MULTIPLE,
-          detailLabel = "同一应用多款不同图标：$appLabel ($pkg)",
+          detailLabel = "同一应用多款不同样式：$appLabel ($pkg)",
           primary = primary.toMember(isKeepPrimary = true),
           duplicates = dups.map { it.toMember(isKeepPrimary = false) },
         )
@@ -362,5 +514,8 @@ object IconDeduplicationEngine {
     widthPx = widthPx,
     heightPx = heightPx,
     isKeepPrimary = isKeepPrimary,
+    styleTag = styleTag,
+    sourcePackName = sourcePackName,
+    pHashHex = visualSignature?.pHashHex.orEmpty(),
   )
 }

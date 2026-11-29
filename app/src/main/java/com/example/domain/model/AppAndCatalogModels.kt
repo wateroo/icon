@@ -61,6 +61,9 @@ data class IconStyleCandidate(
   val imagePath: String? = null,
   val override: IconLayerOverride? = null,
   val sha256: String = "",
+  val styleTag: String = "",
+  val sourcePackName: String = "",
+  val visualHash: String = "",
 )
 
 @Immutable
@@ -204,6 +207,9 @@ data class DuplicateIconMember(
   val widthPx: Int,
   val heightPx: Int,
   val isKeepPrimary: Boolean,
+  val styleTag: String = "",
+  val sourcePackName: String = "",
+  val pHashHex: String = "",
 )
 
 @Immutable

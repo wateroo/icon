@@ -118,7 +118,7 @@ fun DeduplicateCenterSheet(
             color = palette.textPrimary,
           )
           Text(
-            text = "仅清理完全相同或视觉相似的重复图片，完整保留同一应用的多款不同样式图标",
+            text = "基于 DCT 感知哈希 (pHash) 与 SHA-256 剔除重复图片，同时通过元数据保留同一应用的不同风格图标",
             style = MaterialTheme.typography.labelSmall,
             color = palette.textSecondary,
           )
@@ -415,6 +415,22 @@ private fun DuplicateMemberRow(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f, fill = false),
           )
+          if (member.styleTag.isNotBlank() && member.styleTag != member.packName) {
+            Spacer(modifier = Modifier.width(6.dp))
+            Surface(
+              shape = RoundedCornerShape(4.dp),
+              color = palette.accentSoft,
+            ) {
+              Text(
+                text = member.styleTag,
+                style = MaterialTheme.typography.labelSmall,
+                color = palette.accent,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+              )
+            }
+          }
           Spacer(modifier = Modifier.width(6.dp))
           Surface(
             shape = RoundedCornerShape(4.dp),
@@ -429,9 +445,15 @@ private fun DuplicateMemberRow(
           }
         }
         val sizeText = if (member.widthPx > 0) "${member.widthPx}×${member.heightPx}px · " else ""
+        val originText = if (member.sourcePackName.isNotBlank() && member.sourcePackName != member.packName) {
+          "${member.sourcePackName} · "
+        } else {
+          ""
+        }
+        val pHashText = if (member.pHashHex.isNotBlank()) " · pHash:${member.pHashHex.take(8)}" else ""
         val pkgsText = if (member.mappedPackages.isNotEmpty()) member.mappedPackages.joinToString(", ") else "未绑定包名"
         Text(
-          text = "$sizeText${member.packName} · $pkgsText",
+          text = "$sizeText$originText${member.packName} · $pkgsText$pHashText",
           style = MaterialTheme.typography.labelSmall,
           color = palette.textTertiary,
           maxLines = 1,

@@ -50,6 +50,7 @@ data class ImportedIconEntry(
   val mappedPackages: List<String>,
   val pngBytes: ByteArray?,
   val sha256: String,
+  val visualHash: String = "",
 )
 
 object ExternalPackImporter {
@@ -304,6 +305,7 @@ object ExternalPackImporter {
                     val imgFile = File(vaultDir, "${task.safeFile}.png")
                     imgFile.writeBytes(normalizedPng)
                     val sha = sha256Bytes(normalizedPng)
+                    val visualHash = com.example.domain.engine.IconDeduplicationEngine.computeVisualHashMetadata(imgFile)
                     val targetPkgs = appFilterMappings[task.drawableName] ?: emptyList()
                     val display = task.drawableName.replace('_', ' ').replaceFirstChar { it.uppercase() }
                     localList += ImportedIconEntry(
@@ -315,6 +317,7 @@ object ExternalPackImporter {
                       mappedPackages = targetPkgs,
                       pngBytes = null,
                       sha256 = sha,
+                      visualHash = visualHash,
                     )
                   }
 
@@ -527,6 +530,7 @@ object ExternalPackImporter {
                 val imgFile = File(vaultDir, "${task.safeFile}.png")
                 imgFile.writeBytes(normalizedPng)
                 val sha = sha256Bytes(normalizedPng)
+                val visualHash = com.example.domain.engine.IconDeduplicationEngine.computeVisualHashMetadata(imgFile)
 
                 val targetPkgs = appFilterMappings[task.stemLower]?.toList() ?: buildList {
                   if (task.cleanStem.contains('.') && task.cleanStem.length >= 6 && !task.cleanStem.contains(' ')) {
@@ -544,6 +548,7 @@ object ExternalPackImporter {
                   mappedPackages = targetPkgs,
                   pngBytes = null,
                   sha256 = sha,
+                  visualHash = visualHash,
                 )
               }
             }

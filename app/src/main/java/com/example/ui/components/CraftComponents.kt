@@ -468,6 +468,22 @@ fun StyleCandidateCard(
               modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
             )
           }
+          if (candidate.styleTag.isNotBlank() && candidate.styleTag != candidate.sourceLabel) {
+            Spacer(modifier = Modifier.width(6.dp))
+            Surface(
+              shape = RoundedCornerShape(6.dp),
+              color = palette.accentSoft,
+            ) {
+              Text(
+                text = candidate.styleTag,
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.accent,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+              )
+            }
+          }
           if (isSelected) {
             Spacer(modifier = Modifier.width(8.dp))
             Text(

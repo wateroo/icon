@@ -67,6 +67,7 @@ data class ManagedPackEntity(
   indices = [
     Index(value = ["packId"]),
     Index(value = ["sha256"]),
+    Index(value = ["visualHash"]),
   ],
 )
 data class ManagedPackIconEntity(
@@ -79,5 +80,9 @@ data class ManagedPackIconEntity(
   val imagePath: String?,
   val sha256: String,
   val isVector: Boolean,
+  val visualHash: String = "",
+  val styleTag: String = "",
+  val sourcePackName: String = "",
+  val sourcePackId: String = "",
 )
 

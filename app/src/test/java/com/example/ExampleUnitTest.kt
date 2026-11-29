@@ -487,6 +487,127 @@ class ExampleUnitTest {
   }
 
   @Test
+  fun iconDeduplicationEngine_pHashRoundTripsMetadataAndPreservesStyleVariants() {
+    fun buildCheckerIcon(size: Int, fgArgb: Int, bgArgb: Int): IntArray {
+      return IntArray(size * size) { idx ->
+        val x = idx % size
+        val y = idx / size
+        val cx = x - size / 2
+        val cy = y - size / 2
+        if (cx * cx + cy * cy <= (size * size) / 8) fgArgb else bgArgb
+      }
+    }
+
+    fun buildRingIcon(size: Int, fgArgb: Int, bgArgb: Int): IntArray {
+      return IntArray(size * size) { idx ->
+        val x = idx % size
+        val y = idx / size
+        val isCross = kotlin.math.abs(x - y) <= 1 || kotlin.math.abs(x + y - (size - 1)) <= 1
+        if (isCross) fgArgb else bgArgb
+      }
+    }
+
+    val solid32 = IconDeduplicationEngine.computeVisualSignatureFromArgb(
+      argb = buildCheckerIcon(32, 0xFF22AA55.toInt(), 0xFFF5F5F5.toInt()),
+      gridW = 32,
+      gridH = 32,
+      originalWidth = 192,
+      originalHeight = 192,
+    )
+    val solid48Rescaled = IconDeduplicationEngine.computeVisualSignatureFromArgb(
+      argb = buildCheckerIcon(48, 0xFF23AB56.toInt(), 0xFFF5F5F5.toInt()),
+      gridW = 48,
+      gridH = 48,
+      originalWidth = 288,
+      originalHeight = 288,
+    )
+    val lineStyle32 = IconDeduplicationEngine.computeVisualSignatureFromArgb(
+      argb = buildRingIcon(32, 0xFF22AA55.toInt(), 0xFFF5F5F5.toInt()),
+      gridW = 32,
+      gridH = 32,
+      originalWidth = 192,
+      originalHeight = 192,
+    )
+
+    // 1. Compact metadata round-trip
+    val compact = solid32.toCompactMetadata()
+    val parsed = IconDeduplicationEngine.VisualSignature.fromCompactMetadata(compact)
+    assertEquals(solid32, parsed)
+    assertEquals(16, solid32.pHashHex.length)
+
+    // 2. Rescaled same-artwork triggers pHash similarity (distance <= 6) while distinct style stays separate
+    assertTrue(IconDeduplicationEngine.pHashDistance(solid32, solid48Rescaled) <= 6)
+    assertTrue(IconDeduplicationEngine.isVisuallySimilar(solid32, solid48Rescaled))
+    assertFalse(IconDeduplicationEngine.isVisuallySimilar(solid32, lineStyle32))
+
+    // 3. Metadata (styleTag, sourcePackName, pHashHex) propagates cleanly while keeping distinct app styles
+    val groups = IconDeduplicationEngine.findDuplicateGroups(
+      inputs = listOf(
+        IconDeduplicationEngine.IconDedupInput(
+          entryId = "merged_skeuo_hd",
+          packId = "merged",
+          packName = "整合包",
+          drawableName = "wechat_skeuo",
+          title = "微信",
+          imagePath = "merged/wechat_skeuo.png",
+          sha256 = "sha_1",
+          mappedPackages = listOf("com.tencent.mm"),
+          isPreferredPack = true,
+          visualSignature = solid48Rescaled,
+          widthPx = 288,
+          heightPx = 288,
+          styleTag = "拟物/立体",
+          sourcePackName = "拟物精选包",
+        ),
+        IconDeduplicationEngine.IconDedupInput(
+          entryId = "merged_skeuo_sd",
+          packId = "merged",
+          packName = "整合包",
+          drawableName = "wechat_dup",
+          title = "WeChat",
+          imagePath = "merged/wechat_dup.png",
+          sha256 = "sha_2",
+          mappedPackages = listOf("com.tencent.mm"),
+          isPreferredPack = false,
+          visualSignature = solid32,
+          widthPx = 192,
+          heightPx = 192,
+          styleTag = "扁平/简约",
+          sourcePackName = "扁平精选包",
+        ),
+        IconDeduplicationEngine.IconDedupInput(
+          entryId = "merged_line",
+          packId = "merged",
+          packName = "整合包",
+          drawableName = "wechat_line",
+          title = "微信线性",
+          imagePath = "merged/wechat_line.png",
+          sha256 = "sha_3",
+          mappedPackages = listOf("com.tencent.mm"),
+          isPreferredPack = false,
+          visualSignature = lineStyle32,
+          widthPx = 192,
+          heightPx = 192,
+          styleTag = "线性/极简",
+          sourcePackName = "线性图标包",
+        ),
+      ),
+      appLabelsByPkg = mapOf("com.tencent.mm" to "微信"),
+    )
+
+    assertEquals(1, groups.size)
+    val dupGroup = groups.first()
+    assertEquals(DuplicateReason.VISUAL_SIMILAR, dupGroup.reason)
+    assertEquals("merged_skeuo_hd", dupGroup.primary.entryId)
+    assertEquals("拟物/立体", dupGroup.primary.styleTag)
+    assertEquals("拟物精选包", dupGroup.primary.sourcePackName)
+    assertEquals(solid48Rescaled.pHashHex, dupGroup.primary.pHashHex)
+    assertEquals(listOf("merged_skeuo_sd"), dupGroup.duplicates.map { it.entryId })
+    assertEquals("扁平/简约", dupGroup.duplicates.first().styleTag)
+    assertEquals("扁平精选包", dupGroup.duplicates.first().sourcePackName)
+  }
+
+  @Test
   fun apkPackagerEngine_streamingFileBuildProducesValidV1AndV2SignedApk() {
     val tempRoot = Files.createTempDirectory("crafticon_apk_stream_test").toFile()
     try {
