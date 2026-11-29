@@ -353,14 +353,28 @@ fun MyPackExportScreen(
         }
       }
 
-      // Launcher Usage Note (Screenshot 4)
+      // Launcher Usage Note
       item(key = "launcher_note") {
-        Text(
-          text = "导出并前往系统「文件管理 / 下载/CraftIconStudio」点击安装后，在 Nova、Lawnchair 或 ADW 的图标样式中选择「${uiState.project.name}」。覆盖安装后如仍显示旧图标，可重新应用图标包或重启桌面。",
-          style = MaterialTheme.typography.bodyMedium,
-          color = palette.textSecondary,
-          modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
-        )
+        Surface(
+          shape = RoundedCornerShape(12.dp),
+          color = palette.accentSoft.copy(alpha = 0.35f),
+          border = BorderStroke(0.6.dp, palette.accent.copy(alpha = 0.3f)),
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Column(modifier = Modifier.padding(12.dp)) {
+            Text(
+              text = "关于直出 APK 无法安装的说明",
+              style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+              color = palette.accent,
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+              text = "由于 Android 13/14+ 对直接在手机端动态生成的自签名 APK 施加了极其严格的操作系统安全校验，部分系统安装器可能会提示「安装包无效或不兼容」。\n\n建议点击「工程包 .zip」导出完整的 Android Studio 项目源码，在电脑端或通过 AStudio 编译签名，即可 100% 完美安装并发布！",
+              style = MaterialTheme.typography.bodySmall,
+              color = palette.textSecondary,
+            )
+          }
+        }
       }
 
       // Export Resolution, Theme & Installed Icon Packs Summary

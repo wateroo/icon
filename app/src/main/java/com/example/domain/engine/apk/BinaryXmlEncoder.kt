@@ -95,7 +95,7 @@ object BinaryXmlEncoder {
             XmlNode(
               tag = "activity",
               attrs = listOf(
-                XmlAttr(ANDROID_NS, "name", AttrValue.Str("com.crafticon.pack.ThemeActivity")),
+                XmlAttr(ANDROID_NS, "name", AttrValue.Str("android.app.Activity")),
                 XmlAttr(ANDROID_NS, "label", AttrValue.Ref(appLabelResId)),
                 XmlAttr(ANDROID_NS, "exported", AttrValue.Bool(true)),
               ),
