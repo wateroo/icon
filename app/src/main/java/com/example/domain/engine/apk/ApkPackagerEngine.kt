@@ -157,9 +157,34 @@ object ApkPackagerEngine {
     entries: List<StreamingIconEntryInput>,
     identity: SigningIdentity,
   ) {
+    packageSignedApkToFile(
+      outputFile = outputFile,
+      packageName = packageName,
+      appName = appName,
+      versionCode = versionCode,
+      versionName = versionName,
+      appIconPng = appIconPng,
+      primaryEntries = entries,
+      alternateEntries = emptyList(),
+      identity = identity,
+    )
+  }
+
+  fun packageSignedApkToFile(
+    outputFile: File,
+    packageName: String,
+    appName: String,
+    versionCode: Int,
+    versionName: String,
+    appIconPng: ByteArray,
+    primaryEntries: List<StreamingIconEntryInput>,
+    alternateEntries: List<StreamingIconEntryInput>,
+    identity: SigningIdentity,
+  ) {
     val launcherDrawablePair = "ic_pack_launcher" to "res/drawable-nodpi/ic_pack_launcher.png"
-    val iconResPairs = entries.map { it.drawableName to "res/drawable-nodpi/${it.drawableName}.png" }
-    val allDrawablePairs = listOf(launcherDrawablePair) + iconResPairs
+    val allPrimaryPairs = primaryEntries.map { it.drawableName to "res/drawable-nodpi/${it.drawableName}.png" }
+    val allAltPairs = alternateEntries.map { it.drawableName to "res/drawable-nodpi/${it.drawableName}.png" }
+    val allDrawablePairs = listOf(launcherDrawablePair) + allPrimaryPairs + allAltPairs
 
     val arsc = ArscEncoder.encode(
       packageName = packageName,
@@ -178,15 +203,15 @@ object ApkPackagerEngine {
     )
 
     val appFilterBinary = BinaryXmlEncoder.encodeAppFilter(
-      entries.map { it.componentInfo to it.drawableName },
+      primaryEntries.map { it.componentInfo to it.drawableName },
     )
     val drawableBinary = BinaryXmlEncoder.encodeDrawableXml(
-      entries.map { it.drawableName },
+      (primaryEntries + alternateEntries).map { it.drawableName },
     )
 
     val appFilterText = buildString {
       append("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n")
-      for (e in entries) {
+      for (e in primaryEntries) {
         append("  <item component=\"${escapeXml(e.componentInfo)}\" drawable=\"${escapeXml(e.drawableName)}\" />\n")
       }
       append("</resources>\n")
@@ -200,7 +225,10 @@ object ApkPackagerEngine {
       "assets/appfilter.xml" to ZipPayloadSource.Memory(appFilterText, shouldCompress = true),
       launcherDrawablePair.second to ZipPayloadSource.Memory(appIconPng, shouldCompress = false),
     )
-    for (entry in entries) {
+    for (entry in primaryEntries) {
+      rawContentEntries["res/drawable-nodpi/${entry.drawableName}.png"] = ZipPayloadSource.DiskFile(entry.pngFile)
+    }
+    for (entry in alternateEntries) {
       rawContentEntries["res/drawable-nodpi/${entry.drawableName}.png"] = ZipPayloadSource.DiskFile(entry.pngFile)
     }
 

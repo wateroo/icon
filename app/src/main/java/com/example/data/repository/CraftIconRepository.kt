@@ -1138,7 +1138,8 @@ class CraftIconRepository(
       val tempApkFile = File(context.cacheDir, "craft_export_${UUID.randomUUID()}.apk")
 
       try {
-        val apkInputs = ArrayList<ApkPackagerEngine.StreamingIconEntryInput>(total)
+        val primaryApkInputs = ArrayList<ApkPackagerEngine.StreamingIconEntryInput>(total)
+        val alternateApkInputs = mutableListOf<ApkPackagerEngine.StreamingIconEntryInput>()
 
         entries.forEachIndexed { index, app ->
           onProgress(
@@ -1164,7 +1165,7 @@ class CraftIconRepository(
             bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
           }
           bmp.recycle()
-          apkInputs += ApkPackagerEngine.StreamingIconEntryInput(
+          primaryApkInputs += ApkPackagerEngine.StreamingIconEntryInput(
             componentInfo = app.componentInfoKey,
             drawableName = drawableName,
             pngFile = pngFile,
@@ -1194,7 +1195,7 @@ class CraftIconRepository(
                 altBmp.compress(Bitmap.CompressFormat.PNG, 100, out)
               }
               altBmp.recycle()
-              apkInputs += ApkPackagerEngine.StreamingIconEntryInput(
+              alternateApkInputs += ApkPackagerEngine.StreamingIconEntryInput(
                 componentInfo = app.componentInfoKey,
                 drawableName = altDrawableName,
                 pngFile = altFile,
@@ -1241,7 +1242,8 @@ class CraftIconRepository(
           versionCode = project.versionCode.coerceAtLeast(1),
           versionName = project.versionName,
           appIconPng = launcherPng,
-          entries = apkInputs,
+          primaryEntries = primaryApkInputs,
+          alternateEntries = alternateApkInputs,
           identity = signingIdentity,
         )
 
@@ -1364,7 +1366,6 @@ class CraftIconRepository(
               altBmp.recycle()
               zos.closeEntry()
 
-              appFilterSb.append("  <item component=\"${app.componentInfoKey}\" drawable=\"$altDrawableName\" />\n")
               drawableSb.append("  <item drawable=\"$altDrawableName\" />\n")
             }
           }
