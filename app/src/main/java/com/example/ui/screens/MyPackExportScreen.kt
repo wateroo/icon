@@ -507,20 +507,37 @@ fun MyPackExportScreen(
       dismissButton = {
         val outUri = p.outputContentUri
         if (!isBuilding && p.stage == ApkBuildStage.SUCCESS && !outUri.isNullOrBlank()) {
-          TextButton(
-            onClick = {
-              runCatching {
-                val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                  type = "application/vnd.android.package-archive"
-                  putExtra(Intent.EXTRA_STREAM, Uri.parse(outUri))
-                  addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+          Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            TextButton(
+              onClick = {
+                runCatching {
+                  val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(Uri.parse(outUri), "application/vnd.android.package-archive")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  }
+                  context.startActivity(installIntent)
                 }
-                context.startActivity(Intent.createChooser(shareIntent, "分享或使用其他应用打开 APK"))
-              }
-            },
-            modifier = Modifier.testTag("share_exported_apk_btn"),
-          ) {
-            Text("分享 / 打开方式", color = palette.textPrimary)
+              },
+              modifier = Modifier.testTag("install_exported_apk_btn"),
+            ) {
+              Text("安装 APK", color = palette.accent)
+            }
+            TextButton(
+              onClick = {
+                runCatching {
+                  val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = "application/vnd.android.package-archive"
+                    putExtra(Intent.EXTRA_STREAM, Uri.parse(outUri))
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                  }
+                  context.startActivity(Intent.createChooser(shareIntent, "分享或使用其他应用打开 APK"))
+                }
+              },
+              modifier = Modifier.testTag("share_exported_apk_btn"),
+            ) {
+              Text("分享", color = palette.textPrimary)
+            }
           }
         }
       },
